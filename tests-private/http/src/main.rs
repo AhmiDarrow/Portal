@@ -97,7 +97,7 @@ fn plugin_urls_come_out_of_addon_actions() {
 fn a_foreign_restart_is_a_conflict() {
     let (code, body) = from_engine(EngineError::ForeignRestart);
     assert_eq!(code, StatusCode::CONFLICT);
-    let text = body.0["detail"].as_str().unwrap();
+    let text = body.0.detail.as_str();
     assert!(text.contains("already running"));
     assert!(!text.to_ascii_lowercase().contains("password"));
 }
@@ -106,7 +106,7 @@ fn a_foreign_restart_is_a_conflict() {
 fn not_found_uses_a_public_sentence() {
     let (code, body) = from_engine(EngineError::NotFound);
     assert_eq!(code, StatusCode::NOT_FOUND);
-    assert_eq!(body.0["detail"], "That item is gone.");
+    assert_eq!(body.0.detail, "That item is gone.");
 }
 
 #[test]
@@ -116,12 +116,12 @@ fn bad_request_keeps_the_engine_sentence() {
     ));
     assert_eq!(code, StatusCode::BAD_REQUEST);
     assert_eq!(
-        body.0["detail"],
+        body.0.detail,
         "That item is an add-on action, not a video."
     );
     let (code, body) = from_engine(EngineError::BadRequest("Enter a name.".into()));
     assert_eq!(code, StatusCode::BAD_REQUEST);
-    assert_eq!(body.0["detail"], "Enter a name.");
+    assert_eq!(body.0.detail, "Enter a name.");
 }
 
 #[test]
@@ -130,9 +130,9 @@ fn list_put_name_rejects_blank_and_keeps_omitted() {
     assert_eq!(list_put_name(Some("  Show  ")).unwrap(), "Show");
     let err = list_put_name(Some("   ")).unwrap_err();
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert_eq!(err.1 .0["detail"], "Enter a name.");
+    assert_eq!(err.1 .0.detail, "Enter a name.");
     let err = list_put_name(Some("")).unwrap_err();
-    assert_eq!(err.1 .0["detail"], "Enter a name.");
+    assert_eq!(err.1 .0.detail, "Enter a name.");
 }
 
 #[test]
@@ -338,4 +338,98 @@ fn a_settings_window_kodi_opened_names_its_add_on() {
     assert_eq!(plugin_addon("plugin://"), None);
     assert_eq!(plugin_addon("special://home"), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn the_worker_package_switches_the_default_and_keeps_the_legacy_bundle() {
+    async fn url(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        base
+    }
+    let dir = std::env::temp_dir().join(format!("portal-dashboards-{}", std::process::id()));
+    let legacy = dir.join("web");
+    let next = dir.join("web-next");
+    std::fs::create_dir_all(legacy.join("assets")).unwrap();
+    std::fs::create_dir_all(&next).unwrap();
+    std::fs::write(legacy.join("index.html"), "<p>legacy</p>").unwrap();
+    std::fs::write(legacy.join("assets/old.js"), "/* old */").unwrap();
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let request = |base: &str, path: &str| client.get(format!("{base}{path}")).send();
+
+    let legacy_only = url(serve_dashboards(Router::new(), &legacy, &next)).await;
+    assert_eq!(request(&legacy_only, "/").await.unwrap().text().await.unwrap(), "<p>legacy</p>");
+    assert_eq!(request(&legacy_only, "/next/").await.unwrap().status(), StatusCode::NOT_FOUND);
+
+    std::fs::write(next.join("index.html"), "<p>next</p>").unwrap();
+    std::fs::write(next.join("app_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    let preview = url(serve_dashboards(Router::new(), &legacy, &next)).await;
+    assert_eq!(request(&preview, "/").await.unwrap().text().await.unwrap(), "<p>legacy</p>");
+    assert_eq!(request(&preview, "/next/").await.unwrap().text().await.unwrap(), "<p>next</p>");
+
+    std::fs::write(next.join("remedy-webgl-worker.js"), "/* worker */").unwrap();
+    let api = Router::new().route("/vendor/hls.min.js", get(|| async { "hls fixture" }));
+    let release = url(serve_dashboards(api, &legacy, &next)).await;
+    let selector = request(&release, "/").await.unwrap();
+    assert_eq!(selector.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
+    let selector = selector.text().await.unwrap();
+    assert!(selector.contains("WebAssembly.validate"));
+    assert!(selector.contains("/legacy/") && selector.contains("/next/"));
+    assert_eq!(request(&release, "/legacy/").await.unwrap().text().await.unwrap(), "<p>legacy</p>");
+    let old_moved = request(&release, "/legacy").await.unwrap();
+    assert_eq!(old_moved.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(old_moved.headers()[header::LOCATION], "/legacy/");
+    assert_eq!(request(&release, "/assets/old.js").await.unwrap().text().await.unwrap(), "/* old */");
+    assert_eq!(request(&release, "/vendor/hls.min.js").await.unwrap().text().await.unwrap(), "hls fixture");
+    assert_eq!(request(&release, "/next/").await.unwrap().text().await.unwrap(), "<p>next</p>");
+    let moved = request(&release, "/next").await.unwrap();
+    assert_eq!(moved.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(moved.headers()[header::LOCATION], "/next/");
+    let wasm = request(&release, "/next/app_bg.wasm").await.unwrap();
+    assert_eq!(wasm.headers()[header::CONTENT_TYPE], "application/wasm");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wasm_is_compressed() {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/wasm"));
+    let none = axum::http::Extensions::new();
+    assert!(compressible(StatusCode::OK, axum::http::Version::HTTP_11, &headers, &none));
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
+    assert!(!compressible(StatusCode::OK, axum::http::Version::HTTP_11, &headers, &none));
+}
+
+#[test]
+fn request_trace_leaves_pairing_tickets_out() {
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let capture = Capture::default();
+    let read = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || capture.clone())
+        .with_ansi(false)
+        .finish();
+    let request = axum::http::Request::builder()
+        .uri("/api/pair/status?ticket=fixture-secret")
+        .body(Body::empty())
+        .unwrap();
+    tracing::subscriber::with_default(subscriber, || {
+        request_span(&request).in_scope(|| tracing::debug!("served"));
+    });
+    let log = read.0.lock().unwrap();
+    let log = std::str::from_utf8(&log).unwrap();
+    assert!(log.contains("/api/pair/status"));
+    assert!(!log.contains("ticket") && !log.contains("fixture-secret"));
 }

@@ -24,7 +24,7 @@ fn playing(at: f64) -> DeviceStatus {
 
 #[test]
 fn helper_lines_parse() {
-    // The shape `cast_agent.py status` and `watch` print.
+    // The shape `portal-cast-agent status` and `watch` print.
     let line = serde_json::json!({
         "ok": true, "app": "CC1AD845", "state": "PLAYING", "idle_reason": null,
         "current_time": 61.25, "duration": 1320.5, "content_id": MEDIA,

@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/api", "crates/library", "crates/engine", "crates/http", "crates/launcher"]
+members = ["crates/api", "crates/library", "crates/engine", "crates/http", "crates/launcher", "crates/web-app"]
 
 [workspace.package]
-version = "0.3.10"
+version = "1.0.2"
 edition = "2021"
 license = "MIT"
 publish = false

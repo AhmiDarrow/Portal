@@ -34,13 +34,12 @@ Portal runs on 64-bit Windows 10 and 11. It comes with no add-ons and no video: 
 2. Click through. You don't need administrator rights, and Portal installs for your Windows account only. The installer is not code-signed, so Windows may say it comes from an unknown publisher; choose **More info**, then **Run anyway**.
 3. Open **Portal** from the desktop shortcut.
 
-The installer is small because it only carries Portal itself. During setup it downloads and checks the rest:
+The installer includes Portal and the optional Cast helper. Select **Cast to TVs** to install the helper for Chromecast and Cast-enabled TVs. Setup downloads and checks these programs:
 
 | What | When | Why |
 | --- | --- | --- |
 | ffmpeg | always | turns streams into video the browser can play |
 | Kodi | only if it isn't installed | the engine that runs your add-on. Windows asks for permission for this one step |
-| Python for casting | if you tick "Cast to TVs" | sends video to Chromecast and Cast-enabled TVs |
 
 Every download is pinned to a version and checked against a SHA-256 hash. Running the installer again upgrades Portal and skips anything it already has.
 
@@ -114,7 +113,7 @@ These environment variables are all optional.
 | `PORTAL_PORT` | `8490` |
 | `KODI_EXE` | found through Kodi's registry entry, then Program Files |
 | `FFMPEG`, `FFPROBE` | the copies in the install folder, then `PATH` |
-| `PORTAL_CAST_PYTHON`, `PORTAL_CAST_AGENT` | the install folder's `python\` and `cast\` |
+| `PORTAL_CAST_AGENT` | the Cast helper executable in the install folder's `cast\` directory |
 | `PORTAL_CAST_HOSTS` | extra TV addresses to check, separated by commas |
 | `PORTAL_ENCODER` | the graphics card Portal finds by itself. Set `nvidia`, `intel`, `amd` or `cpu` to name it instead |
 | `PORTAL_TRUST_LAN` | unset. `1` lets every device on your network use Portal without pairing |
@@ -125,6 +124,21 @@ These environment variables are all optional.
 
 Portal starts Kodi only when no `kodi.exe` is running, and only one Portal can start it at a time. If Kodi is already running, Portal uses it. It never hides or quits a Kodi it didn't start.
 
+### Linux
+
+The service and the tray build and run on Linux too (`cargo run -p portal-http`; there is no installer yet, and **Install update** is Windows-only). What differs:
+
+| | Linux |
+| --- | --- |
+| Portal's data | `$XDG_DATA_HOME/portal`, else `~/.local/share/portal` (same files as above) |
+| Kodi | `KODI_EXE`, else the distribution's `kodi.bin` (`/usr/lib/<triplet>/kodi/`), else the `kodi` script. Its profile is `~/.kodi` (`KODI_PROFILE` to change), its own add-ons `share/kodi/addons` under its prefix (`KODI_HOME/addons` when set) |
+| Kodi's window | hidden and shown through X11; on a Wayland desktop Portal starts Kodi with `--windowing=x11` (XWayland) so it can. Kodi runs in a session of its own and outlives Portal, as on Windows |
+| Encoding | NVENC on an NVIDIA card (CUDA reads the picture), VA-API on an Intel or AMD card (the first `/dev/dri/renderD*`), else the processor; tried in that order, as on Windows |
+| Secret keys | sealed with a key kept in the Secret Service (GNOME Keyring, KWallet); without one, in `secret.key` in Portal's data folder, readable only by you (0600). The log says which |
+| ffmpeg and the cast helper | ended with Portal however it exits (a small guardian process kills their process group) |
+| Cast helper | `cast/portal-cast-agent` beside the Portal service, or `PORTAL_CAST_AGENT` |
+| Certificates | the system's CA store; Windows' on-demand root fetch has no Linux counterpart |
+
 ## Development
 
 | Path | Contents |
@@ -134,19 +148,43 @@ Portal starts Kodi only when no `kodi.exe` is running, and only one Portal can s
 | `crates/engine` | the Kodi process, JSON-RPC, add-ons, settings, playback |
 | `crates/http` | the local HTTP service (`portal.exe`) |
 | `crates/launcher` | the desktop launcher and tray icon (`portal-launcher.exe`) |
-| `web` | the Vite + TypeScript dashboard |
-| `tools/cast` | the Python casting helper |
-| `tools/notices.py` | writes the licence notices of the Rust crates the programs are built with (run by the installer build) |
+| `web` | the classic dashboard and TV-browser receiver |
+| `crates/web-app` | the RemedyUI dashboard served at `/next/` |
+| `tools/cast` | the Go casting helper |
+| `tools/notices.py` | writes the Rust and Go licence notices for the installer |
 | `installer` | the installer build (Inno Setup) |
 
-Run the service from a checkout. It finds `web/dist`, `web/vendor`, and `tools/cast` in the source tree, and ffmpeg on `PATH`:
+Run the service from a checkout. It finds `web/dist` and `web/vendor` in the source tree and ffmpeg on `PATH`:
 
 ```
 cd web && npm install && npm run build && cd ..
 cargo run -p portal-http
 ```
 
+To enable casting from a checkout, build the helper from `tools/cast`:
+
+```
+cd tools/cast
+go build -trimpath -mod=readonly -o ../../target/release/portal-cast-agent .
+```
+
+Use `portal-cast-agent.exe` as the output name on Windows. An explicit `PORTAL_CAST_AGENT` path also works when the helper is built elsewhere.
+
 For work on the page, `npm run dev` in `web/` serves the dashboard with hot reload. It sends `/api`, `/media`, and `/vendor` requests to port 8490.
+
+To build the RemedyUI dashboard, place the `RemedyUI` checkout next to Portal, install
+the Rust `wasm32-unknown-unknown` target and the `wasm-bindgen-cli` version in
+`Cargo.lock`, then run `./tools/build-web-app.ps1 -WebGlWorker` from PowerShell.
+Use a RemedyUI checkout that includes the WebGL worker package support.
+Start the service and open `http://localhost:8490/`. With both bundles installed, Portal
+opens the RemedyUI dashboard on browsers that support Wasm SIMD. The classic dashboard at
+`/legacy/` also serves the TV-browser receiver, and existing `/#/cast` links reach it.
+`/next/` is the direct RemedyUI address.
+
+For a local HLS build using the portable decoder, add `-PortableCodecs <asset-directory>`.
+Build the assets with RemedyUI's `portable-libav/build.sh wasm` and use a checkout that
+includes both the portable browser player and its packaging option. The standard installer
+uses the browser media backend.
 
 Checks:
 
@@ -159,13 +197,27 @@ The unit tests are kept outside this repository, so `cargo test` and `cargo clip
 
 ### Building the installer
 
-You need Rust, Node.js, Python 3.13 with pip, and [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup` or `scoop install inno-setup`). Then run:
+You need Rust, Go 1.26.11 or newer, Node.js, Python 3.10 or newer to generate licence notices, and Inno Setup 6 (`winget install JRSoftware.InnoSetup` or `scoop install inno-setup`). [Inno Setup](https://jrsoftware.org/isinfo.php)
 
 ```
 powershell -ExecutionPolicy Bypass -File installer\build.ps1
 ```
 
-This writes `target\installer\Portal-Setup-<version>.exe` and its checksum, `Portal-Setup-<version>.exe.sha256`. Attach both to the GitHub release; Portal's updater looks for them there. The build looks up the current ffmpeg and Kodi releases, the Python runtime, and the casting packages, and pins their URLs and SHA-256 hashes into the installer. Nothing from them goes inside the installer.
+This writes `target\installer\Portal-Setup-<version>.exe` and its checksum, `Portal-Setup-<version>.exe.sha256`. The build bundles the Cast executable and pins the URLs and SHA-256 hashes for the ffmpeg and Kodi downloads.
+
+### Publishing a release
+
+1. Set the same version in the Rust workspace and `web/package.json`, and update both lockfiles. Build from the commit that will be tagged. Record the exact RemedyUI revision used for the installer in the release notes so the build can be reproduced.
+2. Verify the installer and its checksum. On Windows, test an in-place update from the currently published stable version and verify that the library, settings, and any installed Cast helper carry over.
+3. Tag the release commit with `v<major>.<minor>.<patch>`. For example, version `1.0.2` uses `v1.0.2` and the asset names `Portal-Setup-1.0.2.exe` and `Portal-Setup-1.0.2.exe.sha256`. Keep published tags fixed.
+4. Push the tag and create a draft GitHub release with both assets. Verify the uploaded installer digest and publish it as the latest stable release. Portal's updater checks GitHub's latest stable release and verifies the installer against the GitHub asset digest or the attached SHA-256 file.
+
+```powershell
+git tag -a v1.0.2 -m "Portal 1.0.2"
+git push origin v1.0.2
+gh release create v1.0.2 target/installer/Portal-Setup-1.0.2.exe target/installer/Portal-Setup-1.0.2.exe.sha256 --verify-tag --draft --title "Portal 1.0.2" --notes-file release-notes.md
+gh release edit v1.0.2 --draft=false --latest
+```
 
 ## License
 

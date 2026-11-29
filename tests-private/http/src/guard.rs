@@ -223,3 +223,29 @@ fn reads_without_sec_fetch_site_need_portals_own_page() {
     let launcher = headers(&[("host", "127.0.0.1:8490")]);
     assert!(check(&Method::GET, "/api/status", &launcher, &[], true).is_ok());
 }
+
+#[test]
+fn older_browser_writes_need_portals_origin_or_page() {
+    let host = ("host", "localhost:8490");
+    let browser = ("user-agent", "Mozilla/5.0 (SMART-TV)");
+    let own = headers(&[host, browser, ("referer", "http://localhost:8490/next/")]);
+    assert!(check(&Method::PUT, "/api/prefs", &own, &[], true).is_ok());
+    let unrelated = headers(&[host, browser, ("referer", "https://other.example/")]);
+    assert_eq!(check(&Method::PUT, "/api/prefs", &unrelated, &[], true), Err(REFUSED_SITE));
+    let no_provenance = headers(&[host, browser]);
+    assert_eq!(check(&Method::PUT, "/api/prefs", &no_provenance, &[], true), Err(REFUSED_SITE));
+    assert!(check(&Method::POST, "/api/app/quit", &headers(&[host]), &[], true).is_ok());
+}
+
+#[test]
+fn frame_protection_preserves_the_svg_sandbox_policy() {
+    let mut response = HeaderMap::new();
+    response.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    add_security_headers(&mut response);
+    let policies: Vec<_> = response.get_all(header::CONTENT_SECURITY_POLICY).iter().collect();
+    assert_eq!(policies, ["default-src 'none'; sandbox", "frame-ancestors 'none'"]);
+    assert_eq!(response[header::X_FRAME_OPTIONS], "DENY");
+}

@@ -25,7 +25,10 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use portal_api::{
+    ErrorBody, OkBody, PairApprove, PairApproved, PairMe, PairStarted, PairState, PairStatus,
+    PairedDevice, TicketQuery,
+};
 use sha2::{Digest, Sha256};
 
 use crate::{fail, from_this_pc, ApiError, AppState};
@@ -72,42 +75,14 @@ struct Pending {
     name: String,
     address: IpAddr,
     created: Instant,
-    /// Set when this PC typed the number in; handed to the device once.
-    key: Option<String>,
-    /// The device that approval added, until it collects its key.
-    device: Option<String>,
+    /// Approval stays in memory until the requesting device collects its key.
+    approval: Option<(Device, String)>,
 }
 
-#[derive(Serialize)]
-pub struct DevicePublic {
-    id: String,
-    name: String,
-    paired_at: i64,
-    last_seen: i64,
-    address: String,
-}
-
-#[derive(Serialize)]
-pub struct Me {
-    paired: bool,
-    this_pc: bool,
-}
-
-#[derive(Serialize)]
-pub struct Started {
-    code: String,
-    ticket: String,
-    expires_in: u64,
-}
-
-#[derive(Deserialize)]
-pub struct TicketQuery {
-    ticket: String,
-}
-
-#[derive(Deserialize)]
-pub struct Approve {
-    code: String,
+#[derive(Debug, PartialEq, Eq)]
+enum StatusError {
+    Expired,
+    Save,
 }
 
 impl Pairing {
@@ -155,33 +130,33 @@ impl Pairing {
         if now - device.last_seen > SEEN_EVERY_MS || device.address != address {
             device.last_seen = now;
             device.address = address;
-            self.save(&inner.devices);
+            let _ = self.save(&inner.devices);
         }
         true
     }
 
-    fn start(&self, peer: SocketAddr, name: String) -> Result<Started, &'static str> {
+    fn start(&self, peer: SocketAddr, name: String) -> Result<PairStarted, &'static str> {
         let address = peer.ip().to_canonical();
         let mut inner = self.lock();
-        self.prune(&mut inner);
+        Self::prune(&mut inner);
         // Full lists drop their oldest unapproved number rather than refuse,
         // so one device asking again and again cannot lock everyone out.
         let from_here = inner
             .pending
             .iter()
-            .filter(|pending| pending.address == address && pending.key.is_none())
+            .filter(|pending| pending.address == address && pending.approval.is_none())
             .count();
         if from_here >= MAX_PENDING_PER_ADDRESS {
             if let Some(oldest) = inner
                 .pending
                 .iter()
-                .position(|pending| pending.address == address && pending.key.is_none())
+                .position(|pending| pending.address == address && pending.approval.is_none())
             {
                 inner.pending.remove(oldest);
             }
         }
         if inner.pending.len() >= MAX_PENDING {
-            let Some(oldest) = inner.pending.iter().position(|pending| pending.key.is_none()) else {
+            let Some(oldest) = inner.pending.iter().position(|pending| pending.approval.is_none()) else {
                 return Err("Too many numbers are waiting. Try again in a few minutes.");
             };
             inner.pending.remove(oldest);
@@ -199,41 +174,49 @@ impl Pairing {
             name,
             address,
             created: Instant::now(),
-            key: None,
-            device: None,
+            approval: None,
         });
-        Ok(Started {
+        Ok(PairStarted {
             code,
             ticket,
             expires_in: CODE_LIFE.as_secs(),
         })
     }
 
-    /// The key once this PC typed the number in, handed out only once.
+    /// The key once this PC typed the number in, handed out only once
+    /// to the requesting address after the new pairing is saved.
     /// `Ok(None)` while the number is still waiting.
-    fn status(&self, ticket: &str) -> Result<Option<String>, ()> {
+    fn status(&self, peer: SocketAddr, ticket: &str) -> Result<Option<String>, StatusError> {
         let mut inner = self.lock();
-        self.prune(&mut inner);
-        let Some(index) = inner.pending.iter().position(|pending| pending.ticket == ticket) else {
-            return Err(());
+        Self::prune(&mut inner);
+        let address = peer.ip().to_canonical();
+        let Some(index) = inner.pending.iter().position(|pending| {
+            pending.address == address && pending.ticket == ticket
+        }) else {
+            return Err(StatusError::Expired);
         };
-        if inner.pending[index].key.is_none() {
+        let Some((device, _)) = &inner.pending[index].approval else {
             return Ok(None);
-        }
-        Ok(inner.pending.remove(index).key)
+        };
+        let mut devices = inner.devices.clone();
+        devices.push(device.clone());
+        self.save(&devices).map_err(|_| StatusError::Save)?;
+        inner.devices = devices;
+        Ok(inner.pending.remove(index).approval.map(|(_, key)| key))
     }
 
     fn approve(&self, code: &str) -> Result<String, &'static str> {
         let code: String = code.chars().filter(char::is_ascii_digit).collect();
         let mut inner = self.lock();
-        self.prune(&mut inner);
-        if inner.devices.len() >= MAX_DEVICES {
+        Self::prune(&mut inner);
+        let approved = inner.pending.iter().filter(|pending| pending.approval.is_some()).count();
+        if inner.devices.len() + approved >= MAX_DEVICES {
             return Err("Remove a device before pairing another.");
         }
         let Some(index) = inner
             .pending
             .iter()
-            .position(|pending| pending.code == code && pending.key.is_none())
+            .position(|pending| pending.code == code && pending.approval.is_none())
         else {
             return Err("No device is showing that number. Check it, or show a new one.");
         };
@@ -241,7 +224,6 @@ impl Pairing {
         let id = random_key().ok_or("Portal could not pair the device.")?[..12].to_string();
         let now = now_ms();
         let pending = &mut inner.pending[index];
-        pending.key = Some(key.clone());
         let device = Device {
             id,
             name: pending.name.clone(),
@@ -251,17 +233,18 @@ impl Pairing {
             address: pending.address.to_string(),
         };
         let name = device.name.clone();
-        pending.device = Some(device.id.clone());
-        inner.devices.push(device);
-        self.save(&inner.devices);
+        pending.approval = Some((device, key));
         Ok(name)
     }
 
-    fn list(&self) -> Vec<DevicePublic> {
-        self.lock()
-            .devices
-            .iter()
-            .map(|device| DevicePublic {
+    fn list(&self) -> Vec<PairedDevice> {
+        let mut inner = self.lock();
+        Self::prune(&mut inner);
+        inner.devices.iter()
+            .chain(inner.pending.iter().filter_map(|pending| {
+                pending.approval.as_ref().map(|(device, _)| device)
+            }))
+            .map(|device| PairedDevice {
                 id: device.id.clone(),
                 name: device.name.clone(),
                 paired_at: device.paired_at,
@@ -271,45 +254,37 @@ impl Pairing {
             .collect()
     }
 
-    fn remove(&self, id: &str) -> bool {
+    fn remove(&self, id: &str) -> std::io::Result<bool> {
         let mut inner = self.lock();
-        let before = inner.devices.len();
-        inner.devices.retain(|device| device.id != id);
-        let removed = inner.devices.len() != before;
-        if removed {
-            self.save(&inner.devices);
+        Self::prune(&mut inner);
+        if let Some(index) = inner.pending.iter().position(|pending| {
+            pending.approval.as_ref().is_some_and(|(device, _)| device.id == id)
+        }) {
+            inner.pending.remove(index);
+            return Ok(true);
         }
-        removed
+        let mut devices = inner.devices.clone();
+        devices.retain(|device| device.id != id);
+        if devices.len() == inner.devices.len() {
+            return Ok(false);
+        }
+        self.save(&devices)?;
+        inner.devices = devices;
+        Ok(true)
     }
 
-    /// Numbers past their time go. A device approved on this PC that never
-    /// came back for its key is removed too, so no key nobody holds stays valid.
-    fn prune(&self, inner: &mut Inner) {
-        let mut abandoned = Vec::new();
-        inner.pending.retain(|pending| {
-            let live = pending.created.elapsed() < CODE_LIFE;
-            if !live {
-                if let Some(id) = &pending.device {
-                    abandoned.push(id.clone());
-                }
-            }
-            live
-        });
-        if !abandoned.is_empty() {
-            inner.devices.retain(|device| !abandoned.contains(&device.id));
-            self.save(&inner.devices);
-        }
+    /// Numbers and uncollected approvals expire together.
+    fn prune(inner: &mut Inner) {
+        inner.pending.retain(|pending| pending.created.elapsed() < CODE_LIFE);
     }
 
     /// Written while the caller holds the lock, so an older list never lands
     /// after a newer one.
-    fn save(&self, devices: &[Device]) {
-        let Ok(text) = serde_json::to_string_pretty(devices) else {
-            return;
-        };
-        if let Err(err) = crate::paths::write_settings(&self.path, text.as_bytes()) {
+    fn save(&self, devices: &[Device]) -> std::io::Result<()> {
+        let text = serde_json::to_vec_pretty(devices).map_err(std::io::Error::other)?;
+        crate::paths::write_settings(&self.path, &text).inspect_err(|err| {
             tracing::warn!("Could not save paired devices: {err}");
-        }
+        })
     }
 }
 
@@ -327,14 +302,25 @@ fn open_path(path: &str) -> bool {
 fn remote_may(method: &Method, path: &str) -> bool {
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').skip(1).collect();
     match (method, parts.as_slice()) {
-        // Reads, except settings forms and add-on management.
-        (&Method::GET | &Method::HEAD, ["api", "addons", _, "settings"])
-        | (&Method::GET | &Method::HEAD, ["api", "app"])
-        | (&Method::GET | &Method::HEAD, ["api", "package-install"])
-        | (&Method::GET | &Method::HEAD, ["api", "repos", ..])
-        | (&Method::GET | &Method::HEAD, ["api", "metadata"])
-        | (&Method::GET | &Method::HEAD, ["api", "devices", ..]) => false,
-        (&Method::GET | &Method::HEAD, _) => true,
+        // Dashboard reads. A new route is PC-only until it is reviewed here.
+        (
+            &Method::GET | &Method::HEAD,
+            ["api", "ping" | "status" | "update" | "source" | "home" | "browse" | "search"
+                | "watchlist" | "bookmarks" | "prefs" | "history" | "addons" | "prompt" | "cast"
+                | "image"],
+        )
+        | (&Method::GET | &Method::HEAD, ["api", "title" | "play", _])
+        | (&Method::GET | &Method::HEAD, ["api", "addons", "updates"])
+        | (&Method::GET | &Method::HEAD, ["api", "image", "web"])
+        | (&Method::GET | &Method::HEAD, ["api", "pair", "me"])
+        | (
+            &Method::GET | &Method::HEAD,
+            ["api", "cast", "receivers" | "session" | "devices" | "device"],
+        )
+        | (&Method::GET | &Method::HEAD, ["api", "subtitles", "settings"])
+        | (&Method::GET | &Method::HEAD, ["api", "subtitles", "file", _])
+        // Polling may claim a credential. A HEAD request must never collect it.
+        | (&Method::GET, ["api", "pair", "status"]) => true,
         // Watching.
         (&Method::POST, ["api", "play"])
         | (&Method::DELETE, ["api", "play", _])
@@ -384,7 +370,10 @@ pub async fn require(State(state): State<AppState>, request: Request, next: Next
         if !open_path(path) {
             return (
                 StatusCode::UNAUTHORIZED,
-                Json(json!({ "detail": NOT_PAIRED, "pair": true })),
+                Json(ErrorBody {
+                    detail: NOT_PAIRED.into(),
+                    pair: Some(true),
+                }),
             )
                 .into_response();
         }
@@ -417,8 +406,8 @@ pub async fn me(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> Json<Me> {
-    Json(Me {
+) -> Json<PairMe> {
+    Json(PairMe {
         paired: state.0.pairing.allowed(peer, &headers),
         this_pc: this_pc(peer, &headers),
     })
@@ -428,7 +417,7 @@ pub async fn start(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> Result<Json<Started>, ApiError> {
+) -> Result<Json<PairStarted>, ApiError> {
     let agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
@@ -443,30 +432,48 @@ pub async fn start(
 
 pub async fn status(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    method: Method,
     Query(query): Query<TicketQuery>,
 ) -> Result<Response, ApiError> {
-    match state.0.pairing.status(&query.ticket) {
-        Ok(None) => Ok(Json(json!({ "state": "waiting" })).into_response()),
+    if method != Method::GET {
+        return Err(fail(StatusCode::METHOD_NOT_ALLOWED, "Use GET to check pairing."));
+    }
+    let mut response = match state.0.pairing.status(peer, &query.ticket) {
+        Ok(None) => Json(PairStatus {
+            state: PairState::Waiting,
+        }).into_response(),
         Ok(Some(key)) => {
             let cookie = format!(
                 "{COOKIE}={key}; Path=/; Max-Age=315360000; HttpOnly; SameSite=Strict"
             );
-            let mut response = Json(json!({ "state": "paired" })).into_response();
+            let mut response = Json(PairStatus {
+            state: PairState::Paired,
+        }).into_response();
             if let Ok(value) = HeaderValue::from_str(&cookie) {
                 response.headers_mut().insert(header::SET_COOKIE, value);
             }
-            Ok(response)
+            response
         }
-        Err(()) => Ok(Json(json!({ "state": "expired" })).into_response()),
-    }
+        Err(StatusError::Expired) => Json(PairStatus {
+            state: PairState::Expired,
+        }).into_response(),
+        Err(StatusError::Save) => return Err(fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save the paired device.",
+        )),
+    };
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 pub async fn approve(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Json(body): Json<Approve>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    if !from_this_pc(peer) {
+    headers: HeaderMap,
+    Json(body): Json<PairApprove>,
+) -> Result<Json<PairApproved>, ApiError> {
+    if !this_pc(peer, &headers) {
         return Err(fail(StatusCode::FORBIDDEN, THIS_PC_ONLY));
     }
     let name = state
@@ -475,14 +482,15 @@ pub async fn approve(
         .approve(&body.code)
         .map_err(|detail| fail(StatusCode::BAD_REQUEST, detail))?;
     tracing::info!(device = %name, "Paired a device");
-    Ok(Json(json!({ "ok": true, "name": name })))
+    Ok(Json(PairApproved { ok: true, name }))
 }
 
 pub async fn devices(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-) -> Result<Json<Vec<DevicePublic>>, ApiError> {
-    if !from_this_pc(peer) {
+    headers: HeaderMap,
+) -> Result<Json<Vec<PairedDevice>>, ApiError> {
+    if !this_pc(peer, &headers) {
         return Err(fail(StatusCode::FORBIDDEN, THIS_PC_ONLY));
     }
     Ok(Json(state.0.pairing.list()))
@@ -491,15 +499,18 @@ pub async fn devices(
 pub async fn device_remove(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     UrlPath(id): UrlPath<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    if !from_this_pc(peer) {
+) -> Result<Json<OkBody>, ApiError> {
+    if !this_pc(peer, &headers) {
         return Err(fail(StatusCode::FORBIDDEN, THIS_PC_ONLY));
     }
-    if !state.0.pairing.remove(&id) {
+    if !state.0.pairing.remove(&id).map_err(|_| {
+        fail(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the device removal.")
+    })? {
         return Err(fail(StatusCode::NOT_FOUND, "That device is not paired."));
     }
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(OkBody { ok: true }))
 }
 
 fn cookie_key(headers: &HeaderMap) -> Option<String> {

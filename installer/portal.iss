@@ -1,9 +1,8 @@
 ; Portal installer. Build it with installer\build.ps1, which stages the files
 ; and generates the pinned download list this script includes.
 ;
-; The installer carries only Portal. During setup it downloads, verifies
-; (SHA-256) and unpacks what Portal needs: ffmpeg, Kodi when it is missing,
-; and a private Python for TV casting when that option is selected.
+; The installer carries Portal and its optional Cast helper. During setup it
+; downloads, verifies (SHA-256) and unpacks ffmpeg and Kodi when needed.
 ; No administrator rights are needed, except for Kodi's own installer.
 
 #ifndef AppVersion
@@ -52,10 +51,12 @@ VersionInfoDescription={#AppName} Setup
 Name: "desktopicon"; Description: "Put a Portal shortcut on the desktop"; GroupDescription: "Shortcuts:"
 Name: "startup"; Description: "Start Portal in the tray when I sign in"; GroupDescription: "Shortcuts:"; Flags: unchecked
 Name: "kodi"; Description: "Install Kodi {#KodiVersion} (Portal needs it; about {#KodiMB} MB download)"; GroupDescription: "Kodi was not found on this PC:"; Check: KodiMissing and not IsUpdate
-Name: "cast"; Description: "Cast to TVs on my network (about {#CastMB} MB download)"; GroupDescription: "Optional:"
+Name: "cast"; Description: "Cast to TVs on my network"; GroupDescription: "Optional:"
 
 [Files]
-Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "\cast\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\cast\portal-cast-agent.exe"; DestDir: "{app}\cast"; Flags: ignoreversion; Tasks: cast
+Source: "{#StageDir}\cast\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}\cast"; Flags: ignoreversion; Tasks: cast
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#Launcher}"; Comment: "Open Portal"
@@ -69,6 +70,14 @@ Type: files; Name: "{autoprograms}\Stop {#AppName}.lnk"
 Type: files; Name: "{userstartup}\{#AppName}.lnk"
 ; The dashboard's file names change with every build, so old ones would pile up.
 Type: filesandordirs; Name: "{app}\web"
+Type: filesandordirs; Name: "{app}\web-next"
+; Earlier versions installed a private Python for their casting helper.
+Type: files; Name: "{app}\cast\cast_agent.py"
+Type: filesandordirs; Name: "{app}\python"
+Type: filesandordirs; Name: "{app}\python.setup"
+Type: filesandordirs; Name: "{app}\python.previous"
+Type: files; Name: "{app}\cast\portal-cast-agent.exe"; Check: CastWasDeselected
+Type: files; Name: "{app}\cast\THIRD-PARTY-NOTICES.txt"; Check: CastWasDeselected
 
 [Registry]
 ; The same value the tray's "Start with Windows" item turns on and off. An
@@ -87,20 +96,24 @@ Filename: "{app}\{#Launcher}"; Parameters: "--stop --quiet"; Flags: runhidden wa
 ; Downloaded during setup, so not in the uninstall log.
 Type: filesandordirs; Name: "{app}\ffmpeg"
 Type: filesandordirs; Name: "{app}\python"
+Type: filesandordirs; Name: "{app}\ffmpeg.setup"
+Type: filesandordirs; Name: "{app}\ffmpeg.previous"
+Type: filesandordirs; Name: "{app}\python.setup"
+Type: filesandordirs; Name: "{app}\python.previous"
 Type: dirifempty; Name: "{app}"
 
 [Code]
 const
   FfmpegArchive = 'ffmpeg.7z';
   KodiSetup = 'kodi-setup.exe';
-  PythonArchive = 'python-embed.zip';
   DownloadTries = 3;
+  RuntimeRenameTries = 30;
 
 var
   DownloadPage: TDownloadWizardPage;
   Problems: String;
   QueuedUrls, QueuedNames, QueuedShas: TArrayOfString;
-  CastPackages: Integer;
+  QueuedVerified: array of Boolean;
 
 { Portal's updater runs the new installer with /UPDATE=1. }
 function IsUpdate(): Boolean;
@@ -137,13 +150,17 @@ begin
 end;
 
 function NeedFfmpeg(): Boolean;
+var
+  Dir: String;
 begin
-  Result := not Unpacked(ExpandConstant('{app}\ffmpeg'), '{#FfmpegVersion}');
+  Dir := ExpandConstant('{app}\ffmpeg');
+  Result := not (Unpacked(Dir, '{#FfmpegVersion}') and
+    FileExists(Dir + '\ffmpeg.exe') and FileExists(Dir + '\ffprobe.exe'));
 end;
 
-function NeedCast(): Boolean;
+function CastWasDeselected(): Boolean;
 begin
-  Result := WizardIsTaskSelected('cast') and not Unpacked(ExpandConstant('{app}\python'), '{#CastRuntimeId}');
+  Result := not WizardIsTaskSelected('cast');
 end;
 
 function NeedKodi(): Boolean;
@@ -165,35 +182,23 @@ begin
   SetArrayLength(QueuedUrls, Count + 1);
   SetArrayLength(QueuedNames, Count + 1);
   SetArrayLength(QueuedShas, Count + 1);
+  SetArrayLength(QueuedVerified, Count + 1);
   QueuedUrls[Count] := Url;
   QueuedNames[Count] := Name;
   QueuedShas[Count] := Sha;
+  QueuedVerified[Count] := False;
 end;
 
-{ CastWheels is "url|sha256|url|sha256|..." }
-procedure AddWheels();
+function VerifiedDownload(const Name: String): Boolean;
 var
-  Rest, Url, Sha: String;
-  Cut, Index: Integer;
+  Index: Integer;
 begin
-  Rest := '{#CastWheels}';
-  Index := 0;
-  while Rest <> '' do begin
-    Cut := Pos('|', Rest);
-    Url := Copy(Rest, 1, Cut - 1);
-    Delete(Rest, 1, Cut);
-    Cut := Pos('|', Rest);
-    if Cut = 0 then begin
-      Sha := Rest;
-      Rest := '';
-    end else begin
-      Sha := Copy(Rest, 1, Cut - 1);
-      Delete(Rest, 1, Cut);
+  Result := False;
+  for Index := 0 to GetArrayLength(QueuedNames) - 1 do
+    if QueuedNames[Index] = Name then begin
+      Result := QueuedVerified[Index] and FileExists(ExpandConstant('{tmp}\' + Name));
+      exit;
     end;
-    Index := Index + 1;
-    Queue(Url, Format('cast-package-%d.zip', [Index]), Sha);
-  end;
-  CastPackages := Index;
 end;
 
 procedure InitializeWizard();
@@ -214,8 +219,6 @@ begin
     Items := Items + Space + 'ffmpeg {#FfmpegVersion} (about {#FfmpegMB} MB)' + NewLine;
   if NeedKodi() then
     Items := Items + Space + 'Kodi {#KodiVersion} (about {#KodiMB} MB)' + NewLine;
-  if NeedCast() then
-    Items := Items + Space + 'Python for casting (about {#CastMB} MB)' + NewLine;
   if Items <> '' then
     Result := Result + NewLine + NewLine + 'Setup will download:' + NewLine + Items;
 end;
@@ -244,6 +247,33 @@ begin
   end;
 end;
 
+function RenameRuntime(const Source, Dest: String): Boolean;
+var
+  Attempt: Integer;
+begin
+  { Windows can keep a runtime file briefly locked after extraction or execution. }
+  for Attempt := 1 to RuntimeRenameTries do begin
+    if RenameFile(Source, Dest) then begin
+      Result := True;
+      exit;
+    end;
+    if Attempt = 1 then
+      Log('Retrying runtime move from ' + Source + ' to ' + Dest);
+    if Attempt < RuntimeRenameTries then
+      Sleep(100);
+  end;
+  Result := False;
+end;
+
+procedure RecoverRuntime(const Dest: String);
+var
+  Backup: String;
+begin
+  Backup := Dest + '.previous';
+  if DirExists(Backup) and not DirExists(Dest) and not RenameRuntime(Backup, Dest) then
+    Log('Could not restore the previous runtime at ' + Backup);
+end;
+
 { Each file is fetched on its own, so one that times out does not cost the
   ones queued after it. }
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -258,14 +288,14 @@ begin
   SetArrayLength(QueuedUrls, 0);
   SetArrayLength(QueuedNames, 0);
   SetArrayLength(QueuedShas, 0);
+  SetArrayLength(QueuedVerified, 0);
+  { If a previous setup stopped between renames, restore the runtime before
+    deciding which downloads the install needs. }
+  RecoverRuntime(ExpandConstant('{app}\ffmpeg'));
   if NeedFfmpeg() then
     Queue('{#FfmpegUrl}', FfmpegArchive, '{#FfmpegSha256}');
   if NeedKodi() then
     Queue('{#KodiUrl}', KodiSetup, '{#KodiSha256}');
-  if NeedCast() then begin
-    Queue('{#PythonUrl}', PythonArchive, '{#PythonSha256}');
-    AddWheels();
-  end;
   if GetArrayLength(QueuedUrls) = 0 then
     exit;
   Aborted := False;
@@ -273,7 +303,9 @@ begin
   DownloadPage.Show;
   try
     for Index := 0 to GetArrayLength(QueuedUrls) - 1 do
-      if not DownloadOne(Index, Aborted) then begin
+      if DownloadOne(Index, Aborted) then
+        QueuedVerified[Index] := True
+      else begin
         if Aborted then begin
           Result := False;
           exit;
@@ -301,7 +333,7 @@ begin
   Dir := AddBackslash(ExpandConstant('{app}'));
   StringChangeEx(Dir, '''', '''''', True);
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -Command "''portal-launcher'',''portal'' | ' +
+    '-NoProfile -NonInteractive -Command "''portal-launcher'',''portal'',''portal-cast-agent'' | ' +
     'ForEach-Object { Get-Process -Name $_ -ErrorAction SilentlyContinue } | ' +
     'Where-Object { $_.Path -and $_.Path.StartsWith(''' + Dir + ''', ''OrdinalIgnoreCase'') } | ' +
     'Stop-Process -Force -PassThru | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue"',
@@ -349,12 +381,48 @@ begin
     end;
 end;
 
+{ Validate a sibling staging directory before replacing the installed one.
+  Use renames on the same volume and retain the old runtime if publishing fails. }
+procedure PublishRuntime(const Stage, Dest: String);
+var
+  Backup: String;
+  HadRuntime: Boolean;
+begin
+  Backup := Dest + '.previous';
+  if DirExists(Backup) then begin
+    if not DirExists(Dest) then begin
+      { An earlier setup may have stopped between the two renames. }
+      if not RenameRuntime(Backup, Dest) then
+        RaiseException('could not restore the previous runtime at ' + Backup);
+    end else if not DelTree(Backup, True, True, True) then
+      RaiseException('could not remove an earlier runtime backup');
+  end;
+  HadRuntime := DirExists(Dest);
+  if HadRuntime and not RenameRuntime(Dest, Backup) then
+    RaiseException('could not move the installed runtime');
+  if not RenameRuntime(Stage, Dest) then begin
+    if HadRuntime and not RenameRuntime(Backup, Dest) then
+      RaiseException('could not publish the runtime; the previous runtime is at ' + Backup);
+    RaiseException('could not publish the runtime');
+  end;
+  if HadRuntime and not DelTree(Backup, True, True, True) then
+    Log('Could not remove runtime backup at ' + Backup);
+end;
+
+procedure PrepareRuntime(const Stage: String);
+begin
+  if DirExists(Stage) and not DelTree(Stage, True, True, True) then
+    RaiseException('could not clear an earlier staging directory');
+  if not ForceDirectories(Stage) then
+    RaiseException('could not create the runtime staging directory');
+end;
+
 procedure SetUpFfmpeg();
 var
-  Archive, Scratch, Build, Dest: String;
+  Archive, Scratch, Build, Dest, Stage: String;
 begin
   Archive := ExpandConstant('{tmp}\' + FfmpegArchive);
-  if not FileExists(Archive) then begin
+  if not VerifiedDownload(FfmpegArchive) then begin
     if NeedFfmpeg() then
       Problem('ffmpeg was not downloaded. Video playback needs it.');
     exit;
@@ -362,72 +430,29 @@ begin
   Status('Setting up ffmpeg...');
   Scratch := ExpandConstant('{tmp}\ffmpeg');
   Dest := ExpandConstant('{app}\ffmpeg');
+  Stage := Dest + '.setup';
   try
     ExtractArchive(Archive, Scratch, '', True, nil);
     Build := FirstSubdir(Scratch);
-    DelTree(Dest, True, True, True);
-    ForceDirectories(Dest);
-    if not (FileCopy(Build + '\bin\ffmpeg.exe', Dest + '\ffmpeg.exe', False)
-      and FileCopy(Build + '\bin\ffprobe.exe', Dest + '\ffprobe.exe', False)) then
+    if Build = '' then
       RaiseException('the archive layout was not recognised');
-    FileCopy(Build + '\LICENSE', Dest + '\LICENSE.txt', False);
-    SaveStringToFile(Dest + '\README.txt',
+    PrepareRuntime(Stage);
+    if not (FileCopy(Build + '\bin\ffmpeg.exe', Stage + '\ffmpeg.exe', False)
+      and FileCopy(Build + '\bin\ffprobe.exe', Stage + '\ffprobe.exe', False)
+      and FileCopy(Build + '\LICENSE', Stage + '\LICENSE.txt', False)) then
+      RaiseException('the archive layout was not recognised');
+    if not SaveStringToFile(Stage + '\README.txt',
       'Unmodified ffmpeg {#FfmpegVersion} "essentials" build from https://www.gyan.dev/ffmpeg/builds/' + #13#10 +
       'Licensed under the GNU GPL version 3 (LICENSE.txt). Source: https://ffmpeg.org/download.html' + #13#10 +
-      'Portal runs ffmpeg and ffprobe as separate programs.' + #13#10, False);
-    SaveStringToFile(Dest + '\VERSION.txt', '{#FfmpegVersion}', False);
+      'Portal runs ffmpeg and ffprobe as separate programs.' + #13#10, False)
+      or not SaveStringToFile(Stage + '\VERSION.txt', '{#FfmpegVersion}', False) then
+      RaiseException('could not write the runtime metadata');
+    PublishRuntime(Stage, Dest);
   except
     Problem('ffmpeg could not be set up: ' + GetExceptionMessage);
   end;
+  DelTree(Stage, True, True, True);
   DelTree(Scratch, True, True, True);
-end;
-
-procedure SetUpCast();
-var
-  Archive, Dest, Site, Pth: String;
-  Find: TFindRec;
-  Index: Integer;
-begin
-  Archive := ExpandConstant('{tmp}\' + PythonArchive);
-  if not FileExists(Archive) then begin
-    if NeedCast() then
-      Problem('The casting runtime was not downloaded. Casting to TVs will not work.');
-    exit;
-  end;
-  { Each package has its own download now. A runtime missing one would not
-    cast, and its VERSION.txt would stop the next setup from repairing it,
-    so a working runtime is only replaced by a complete one. }
-  for Index := 1 to CastPackages do
-    if not FileExists(ExpandConstant(Format('{tmp}\cast-package-%d.zip', [Index]))) then begin
-      Problem('Part of the casting runtime was not downloaded. Casting to TVs will not work.');
-      exit;
-    end;
-  Status('Setting up casting...');
-  Dest := ExpandConstant('{app}\python');
-  Site := Dest + '\Lib\site-packages';
-  try
-    DelTree(Dest, True, True, True);
-    ExtractArchive(Archive, Dest, '', True, nil);
-    ForceDirectories(Site);
-    Index := 1;
-    while FileExists(ExpandConstant(Format('{tmp}\cast-package-%d.zip', [Index]))) do begin
-      ExtractArchive(ExpandConstant(Format('{tmp}\cast-package-%d.zip', [Index])), Site, '', True, nil);
-      Index := Index + 1;
-    end;
-    { The embeddable runtime only searches the folders its ._pth file lists. }
-    if FindFirst(Dest + '\python*._pth', Find) then
-      try
-        Pth := Dest + '\' + Find.Name;
-      finally
-        FindClose(Find);
-      end;
-    if (Pth = '') or not SaveStringToFile(Pth, #13#10 + 'Lib\site-packages' + #13#10, True) then
-      RaiseException('the Python runtime layout was not recognised');
-    SaveStringToFile(Dest + '\VERSION.txt', '{#CastRuntimeId}', False);
-  except
-    Problem('Casting could not be set up: ' + GetExceptionMessage);
-    DelTree(Dest, True, True, True);
-  end;
 end;
 
 procedure SetUpKodi();
@@ -436,7 +461,7 @@ var
   Code: Integer;
 begin
   Setup := ExpandConstant('{tmp}\' + KodiSetup);
-  if not FileExists(Setup) then begin
+  if not VerifiedDownload(KodiSetup) then begin
     if NeedKodi() then
       Problem('Kodi was not downloaded. Install it from https://kodi.tv/download before opening Portal.');
     exit;
@@ -453,7 +478,6 @@ var
 begin
   if CurStep = ssPostInstall then begin
     SetUpFfmpeg();
-    SetUpCast();
     SetUpKodi();
   end else if CurStep = ssDone then begin
     if Problems <> '' then

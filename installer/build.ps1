@@ -3,24 +3,24 @@
   Builds the Portal installer: target\installer\Portal-Setup-<version>.exe
 
 .DESCRIPTION
-  The installer carries only Portal's own files. Everything else is
+  The installer carries Portal and its optional Cast helper. Other programs are
   downloaded on the user's PC during setup, from pinned URLs that are checked
   against SHA-256 hashes resolved here at build time:
 
     ffmpeg   gyan.dev "essentials" build (GPL; runs as a separate program)
     Kodi     the current stable release, only when Kodi is not installed
-    Python   the embeddable runtime plus the cast helper's wheels, only when
-             the "Cast to TVs" option is selected
 
-  Steps: build portal.exe, portal-launcher.exe and web\dist; stage them;
+  Steps: build portal.exe, portal-launcher.exe, portal-cast-agent.exe, web\dist and the RemedyUI
+  dashboard (web-next, served at /next/); stage them;
   resolve the downloads into target\installer\downloads.iss; compile
   installer\portal.iss with Inno Setup 6; write the installer's SHA-256 to
   Portal-Setup-<version>.exe.sha256 for Portal's updater.
 
-  Requires Rust, Node.js, Python 3.13 with pip, and Inno Setup 6.
+  Requires Rust, Go 1.26.11 or newer, Node.js, Python 3.10 or newer for the licence notices,
+  and Inno Setup 6.
 
 .PARAMETER SkipBuild
-  Reuse the existing release binaries and web\dist.
+  Reuse the existing release binaries (including the Cast helper) and web builds.
 #>
 [CmdletBinding()]
 param(
@@ -34,9 +34,8 @@ $Root = Split-Path -Parent $PSScriptRoot
 $Out = Join-Path $Root 'target\installer'
 $Cache = Join-Path $Out 'cache'
 $Stage = Join-Path $Out 'stage'
+$CastExe = Join-Path $Root 'target\release\portal-cast-agent.exe'
 
-# The cast helper runs on this Python. Wheels are resolved for the same minor version.
-$PythonVersion = '3.13.13'
 $KodiMirror = 'https://mirrors.kodi.tv/releases/windows/win64/'
 
 function Step($text) { Write-Host "==> $text" -ForegroundColor Cyan }
@@ -99,9 +98,16 @@ $Version = (Select-String -Path (Join-Path $Root 'Cargo.toml') -Pattern '^versio
 if (-not $SkipBuild) {
   Step "Building Portal $Version"
   Invoke-Checked cargo @('build', '--release', '--locked', '-p', 'portal-http', '-p', 'portal-launcher')
+  $previousCgo = $env:CGO_ENABLED
+  try {
+    $env:CGO_ENABLED = '0'
+    Invoke-Checked go @('build', '-trimpath', '-mod=readonly', '-o', $CastExe, '.') (Join-Path $Root 'tools\cast')
+  } finally { $env:CGO_ENABLED = $previousCgo }
   $web = Join-Path $Root 'web'
   Invoke-Checked npm @('ci', '--no-audit', '--no-fund') $web
   Invoke-Checked npm @('run', 'build') $web
+  # The RemedyUI dashboard, served at /next/ beside the page above.
+  Invoke-Checked pwsh @('-NoProfile', '-File', (Join-Path $Root 'tools\build-web-app.ps1'), '-WebGlWorker')
 }
 
 Step 'Staging Portal'
@@ -110,15 +116,16 @@ New-Item -ItemType Directory -Force $Stage, (Join-Path $Stage 'vendor'), (Join-P
 Copy-Item (Join-Path $Root 'target\release\portal.exe') $Stage
 Copy-Item (Join-Path $Root 'target\release\portal-launcher.exe') $Stage
 Copy-Item (Join-Path $Root 'web\dist') (Join-Path $Stage 'web') -Recurse
+Copy-Item (Join-Path $Root 'target\remedy\web\portal-web') (Join-Path $Stage 'web-next') -Recurse
 Copy-Item (Join-Path $Root 'web\vendor\hls.min.js') (Join-Path $Stage 'vendor')
 Copy-Item (Join-Path $Root 'web\vendor\hls.js.LICENSE.txt') (Join-Path $Stage 'vendor')
 # The dashboard's typefaces are built into web\dist; their licences go with them.
 Copy-Item (Join-Path $Root 'web\src\fonts\*.LICENSE.txt') (Join-Path $Stage 'vendor')
-Copy-Item (Join-Path $Root 'tools\cast\cast_agent.py') (Join-Path $Stage 'cast')
+Copy-Item $CastExe (Join-Path $Stage 'cast')
 foreach ($doc in 'LICENSE', 'README.md') { Copy-Item (Join-Path $Root $doc) $Stage }
-# The licences of the Rust crates built into portal.exe and portal-launcher.exe.
-Invoke-Checked python @((Join-Path $Root 'tools\notices.py'), (Join-Path $Stage 'THIRD-PARTY-NOTICES.txt'))
-foreach ($required in 'portal.exe', 'portal-launcher.exe', 'web\index.html', 'vendor\hls.min.js', 'cast\cast_agent.py', 'THIRD-PARTY-NOTICES.txt') {
+# Record the native dependencies built into the Portal programs.
+Invoke-Checked python @((Join-Path $Root 'tools\notices.py'), (Join-Path $Stage 'THIRD-PARTY-NOTICES.txt'), (Join-Path $Stage 'cast\THIRD-PARTY-NOTICES.txt'))
+foreach ($required in 'portal.exe', 'portal-launcher.exe', 'web\index.html', 'web-next\index.html', 'web-next\remedy-webgl-worker.js', 'web-next\remedy-webgl-worker-wasm.js', 'web-next\remedy-webgl-worker-wasm_bg.wasm', 'vendor\hls.min.js', 'cast\portal-cast-agent.exe', 'cast\THIRD-PARTY-NOTICES.txt', 'THIRD-PARTY-NOTICES.txt') {
   if (-not (Test-Path (Join-Path $Stage $required))) { throw "Staged install is missing $required" }
 }
 
@@ -145,33 +152,6 @@ $kodiSha = (Get-Text "$kodiUrl.sha256").Trim().Split()[0].ToLower()
 $kodiSize = Get-RemoteSize $kodiUrl
 Write-Host "    Kodi $kodiVersion ($([math]::Round($kodiSize / 1MB)) MB)"
 
-Step 'Resolving the cast runtime'
-$pythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
-$pythonFile = Get-Cached $pythonUrl "python-$PythonVersion-embed-amd64.zip"
-$pythonSha = Get-Sha256 $pythonFile
-$castBytes = (Get-Item $pythonFile).Length
-$report = Join-Path $Out 'cast-wheels.json'
-$pythonMinor = ($PythonVersion.Split('.')[0..1] -join '.')
-Invoke-Checked python @(
-  '-m', 'pip', 'install', '--dry-run', '--quiet', '--disable-pip-version-check', '--ignore-installed',
-  '--report', $report, '--target', (Join-Path $Out 'cast-dry-run'),
-  '--only-binary=:all:', '--platform', 'win_amd64', '--implementation', 'cp',
-  '--python-version', $pythonMinor,
-  '-r', (Join-Path $Root 'tools\cast\requirements.txt')
-)
-$wheels = (Get-Content $report -Raw -Encoding utf8 | ConvertFrom-Json).install
-$wheelSpec = @()
-$runtimeId = @("python-$PythonVersion")
-foreach ($wheel in $wheels) {
-  $info = $wheel.download_info
-  $sha = $info.archive_info.hashes.sha256
-  if (-not $sha) { throw "No sha256 for $($info.url)" }
-  $wheelSpec += "$($info.url)|$sha"
-  $runtimeId += "$($wheel.metadata.name)-$($wheel.metadata.version)"
-  $castBytes += Get-RemoteSize $info.url
-}
-Write-Host "    $($wheels.Count) packages, $([math]::Round($castBytes / 1MB)) MB with Python"
-
 Step 'Writing downloads.iss'
 $downloads = @"
 ; Generated by installer\build.ps1. Do not edit.
@@ -183,11 +163,6 @@ $downloads = @"
 #define KodiUrl "$(Iss $kodiUrl)"
 #define KodiSha256 "$kodiSha"
 #define KodiMB "$([math]::Ceiling($kodiSize / 1MB))"
-#define PythonUrl "$(Iss $pythonUrl)"
-#define PythonSha256 "$pythonSha"
-#define CastWheels "$(Iss ($wheelSpec -join '|'))"
-#define CastRuntimeId "$(Iss ($runtimeId -join ';'))"
-#define CastMB "$([math]::Ceiling($castBytes / 1MB))"
 "@
 Set-Content (Join-Path $Out 'downloads.iss') $downloads -Encoding utf8
 

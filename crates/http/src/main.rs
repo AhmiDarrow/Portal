@@ -10,7 +10,6 @@ use std::collections::{HashMap, VecDeque};
 use std::future::IntoFuture;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,8 +22,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use portal_api::{
+    ActionBody, AudioBody, ErrorBody, HistoryName, HistoryTitle, IncomingFile, Ping, ProgressBody,
+    QualityBody, RunBody, SeekBody, ZipInstall,
     AddonList, AddonUpdates, BrowsePage, CardList, HistoryList, Home, InstallResult, JobState, ListPut, OkBody,
-    PlayAccepted, PlayJob, PlayKind, PlayRequest, ProgressReport, Prompt, PromptAction,
+    PlayAccepted, PlayJob, PlayKind, PlayRequest, Prompt, PromptAction,
     PromptAnswer, PromptBody, PromptKind, RemoveResult, RepoDetail, RepoList, SavedMap, SavedQuery,
     SettingWrite, SettingsDoc, Source, Status, TitleDetail, TitleKind, WindowRequest,
 };
@@ -45,6 +46,7 @@ mod backup;
 mod cast;
 mod early;
 mod guard;
+mod image_proxy;
 mod job;
 mod metadata;
 mod packs;
@@ -72,6 +74,8 @@ struct Inner {
     picking: Mutex<HashMap<String, u32>>,
     /// Whole-season files already chosen, so the next episode prefers the same file.
     packs: Mutex<packs::SeasonPacks>,
+    /// Pictures from other sites for pages that cannot load them cross-site.
+    image_proxy: image_proxy::ImageProxy,
     /// Flips to true once when Portal starts shutting down.
     stopping: tokio::sync::watch::Sender<bool>,
 }
@@ -92,18 +96,6 @@ struct SearchQuery {
 #[derive(Deserialize)]
 struct ImageQuery {
     path: String,
-}
-
-#[derive(serde::Serialize)]
-struct ActionBody {
-    ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    browse_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    settings_addon: Option<String>,
-    /// True when a RunPlugin action was started; the page should watch `/api/prompt`.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    ran: bool,
 }
 
 struct CachedBrowse {
@@ -165,6 +157,16 @@ async fn note_server_error(
     response
 }
 
+fn request_span(request: &axum::extract::Request) -> tracing::Span {
+    // Pairing tickets and other request data may appear in the query.
+    tracing::debug_span!(
+        "request",
+        method = %request.method(),
+        path = %request.uri().path(),
+        version = ?request.version()
+    )
+}
+
 /// Vite names each built asset after its content, so a browser may keep one
 /// for good; the page that names them is checked every time.
 async fn static_cache(
@@ -190,6 +192,36 @@ async fn static_cache(
     response
 }
 
+/// Serves the page in `dir` at `/next/` (and sends `/next` there, so its relative
+/// addresses resolve inside it).
+fn serve_next(app: axum::Router, dir: &std::path::Path) -> axum::Router {
+    app.route("/next", get(|| async { axum::response::Redirect::permanent("/next/") }))
+        .nest_service("/next/", ServeDir::new(dir).append_index_html_on_directories(true))
+}
+
+fn serve_dashboards(mut app: Router, legacy: &std::path::Path, next: &std::path::Path) -> Router {
+    let has_next = next.join("index.html").is_file();
+    if has_next {
+        app = serve_next(app, next);
+    }
+    if !legacy.join("index.html").is_file() {
+        return app.fallback(get(dashboard_missing));
+    }
+    let legacy_files = ServeDir::new(legacy).append_index_html_on_directories(true);
+    app = app
+        .route("/legacy", get(|| async { axum::response::Redirect::permanent("/legacy/") }))
+        .nest_service("/legacy/", legacy_files.clone())
+        .fallback_service(legacy_files);
+    // Only the qualified release package should become the default. Older
+    // preview builds stay available through their original /next/ address.
+    if has_next && next.join("remedy-webgl-worker.js").is_file() {
+        app = app.route("/", get(|| async {
+            axum::response::Html(include_str!("dashboard.html"))
+        }));
+    }
+    app
+}
+
 /// Text is worth compressing; video, pictures and event streams are not,
 /// and a byte range must stay the bytes asked for.
 fn compressible(
@@ -208,6 +240,8 @@ fn compressible(
         && (kind.starts_with("text/")
             || kind.starts_with("application/json")
             || kind.starts_with("application/javascript")
+            || kind.starts_with("application/wasm")
+            || kind.starts_with("application/manifest+json")
             || kind.starts_with("image/svg+xml"))
 }
 
@@ -284,13 +318,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(portal_dir.join("hls"))?;
 
     let kodi_exe = paths::kodi_exe();
-    let profile = std::env::var_os("APPDATA")
-        .map(|dir| PathBuf::from(dir).join("Kodi"))
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Default\AppData\Roaming\Kodi"));
-    let programs_addons = kodi_exe
-        .parent()
-        .map(|dir| dir.join("addons"))
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Kodi\addons"));
+    let profile = paths::kodi_profile();
+    let programs_addons = paths::kodi_system_addons(&kodi_exe);
 
     let supervisor = Supervisor::start(ProcessConfig {
         host: "127.0.0.1".to_string(),
@@ -332,10 +361,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         prefs: Mutex::new(prefs::PrefsStore::open(&portal_dir)),
         picking: Mutex::new(HashMap::new()),
         packs: Mutex::new(packs::SeasonPacks::open(&portal_dir)),
+        image_proxy: image_proxy::ImageProxy::new(image_proxy::Limits::from_env()),
         stopping: tokio::sync::watch::Sender::new(false),
     }));
 
-    let mut app = Router::new()
+    let app = Router::new()
         .route("/api/ping", get(ping))
         .route("/api/shutdown", post(shutdown))
         .route("/api/status", get(status))
@@ -450,6 +480,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             post(repo_install_addon),
         )
         .route("/api/image", get(image))
+        .route("/api/image/web", get(image_proxy::image_web))
         .route("/api/pair/me", get(pairing::me))
         .route("/api/pair/start", post(pairing::start))
         .route("/api/pair/status", get(pairing::status))
@@ -459,16 +490,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .route("/media/{session}/{name}", get(media))
         .route("/vendor/hls.min.js", get(hls_script))
         .layer(axum::middleware::from_fn(note_server_error))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .with_state(state.clone());
 
+    let next = paths::web_next_dist();
     let dist = paths::web_dist();
-    if dist.join("index.html").is_file() {
-        app = app.fallback_service(ServeDir::new(&dist).append_index_html_on_directories(true));
-    } else {
-        app = app.fallback(get(dashboard_missing));
-    }
-    let app = app
+    let app = serve_dashboards(app, &dist, &next)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             pairing::require,
@@ -483,6 +510,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     clear_dir(&portal_dir.join("hls"));
     tracing::info!("Portal listening on http://{bind}");
     tracing::info!("Dashboard {}", dist.display());
+    tracing::info!("Next dashboard {} at /next/", next.display());
     if let Some(url) = cast_url {
         tracing::info!("Cast url {url}");
     }
@@ -544,12 +572,12 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
 
 /// Identifies this service to the desktop launcher. The pid lets a stop wait
 /// for the process to exit (it quits Kodi after the port closes).
-async fn ping() -> Json<serde_json::Value> {
-    Json(json!({
-        "app": "portal",
-        "version": env!("CARGO_PKG_VERSION"),
-        "pid": std::process::id(),
-    }))
+async fn ping() -> Json<Ping> {
+    Json(Ping {
+        app: "portal".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        pid: std::process::id(),
+    })
 }
 
 /// Loopback only, and only with the launcher's header: a custom header forces
@@ -628,10 +656,16 @@ async fn read_store<T: Send + 'static>(
         })
 }
 
-type ApiError = (StatusCode, Json<serde_json::Value>);
+type ApiError = (StatusCode, Json<ErrorBody>);
 
 fn fail(code: StatusCode, detail: impl Into<String>) -> ApiError {
-    (code, Json(json!({ "detail": detail.into() })))
+    (
+        code,
+        Json(ErrorBody {
+            detail: detail.into(),
+            pair: None,
+        }),
+    )
 }
 
 fn from_engine(err: EngineError) -> ApiError {
@@ -753,26 +787,8 @@ async fn history_clear(State(state): State<AppState>) -> Result<Json<OkBody>, Ap
     Ok(Json(OkBody { ok: true }))
 }
 
-#[derive(Debug, Deserialize)]
-struct HistoryName {
-    #[serde(default)]
-    name: String,
-    #[serde(flatten)]
-    title: HistoryTitle,
-}
-
 /// The title the page showed at a slot. Rows shift while something plays,
 /// so the slot alone can point at a neighbour.
-#[derive(Debug, Default, Deserialize)]
-struct HistoryTitle {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    season: Option<u32>,
-    #[serde(default)]
-    episode: Option<u32>,
-}
-
 fn history_row(store: &Store, slot: usize, title: &HistoryTitle) -> Option<usize> {
     match title.id.as_deref() {
         Some(id) => store.history_slot(slot, id, title.season, title.episode),
@@ -1011,16 +1027,6 @@ async fn addons(State(state): State<AppState>) -> Result<Json<AddonList>, ApiErr
     Ok(Json(list))
 }
 
-#[derive(Deserialize)]
-struct ProgressBody {
-    #[serde(flatten)]
-    report: ProgressReport,
-    /// Pause, stop, seek, and leaving the page ask to write the file now.
-    /// A steady playhead omits it.
-    #[serde(default)]
-    flush: bool,
-}
-
 async fn progress(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1121,11 +1127,6 @@ async fn settings_action(
     }))
 }
 
-#[derive(Deserialize)]
-struct RunBody {
-    file: String,
-}
-
 /// Run an add-on row that is not a video, as Kodi does when one is picked:
 /// `RunPlugin`. Playback stays on `/api/play`.
 async fn run_plugin(
@@ -1173,7 +1174,7 @@ const INCOMING_LIMIT: usize = 32 * 1024 * 1024;
 /// The original name is not kept.
 async fn incoming_file(
     mut multipart: axum::extract::Multipart,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<IncomingFile>, ApiError> {
     let mut saved: Option<std::path::PathBuf> = None;
     while let Some(field) = multipart
         .next_field()
@@ -1208,9 +1209,9 @@ async fn incoming_file(
     let Some(path) = saved else {
         return Err(fail(StatusCode::BAD_REQUEST, "Choose a file."));
     };
-    Ok(Json(serde_json::json!({
-        "path": path.display().to_string(),
-    })))
+    Ok(Json(IncomingFile {
+        path: path.display().to_string(),
+    }))
 }
 
 fn incoming_extension(name: &str) -> &'static str {
@@ -1916,11 +1917,6 @@ async fn play_stop(
     Ok(Json(OkBody { ok: true }))
 }
 
-#[derive(Deserialize)]
-struct SeekBody {
-    seconds: f64,
-}
-
 async fn play_seek(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -1933,12 +1929,6 @@ async fn play_seek(
         .await
         .map_err(from_engine)?;
     Ok(Json(job))
-}
-
-#[derive(Deserialize)]
-struct QualityBody {
-    quality: portal_api::Quality,
-    seconds: f64,
 }
 
 async fn play_quality(
@@ -1957,12 +1947,6 @@ async fn play_quality(
     Ok(Json(job))
 }
 
-#[derive(Deserialize)]
-struct AudioBody {
-    index: u32,
-    seconds: f64,
-}
-
 async fn play_audio(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -1977,13 +1961,6 @@ async fn play_audio(
         .await
         .map_err(from_engine)?;
     Ok(Json(job))
-}
-
-#[derive(Deserialize)]
-struct ZipInstall {
-    url: String,
-    #[serde(default)]
-    name: Option<String>,
 }
 
 async fn repos_list(State(state): State<AppState>) -> Result<Json<RepoList>, ApiError> {

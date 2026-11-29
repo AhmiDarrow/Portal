@@ -16,8 +16,9 @@
 //!   Portal behind a proxy or on a name of your own.
 //! - A change (anything but GET, HEAD or OPTIONS) sent by a browser must come
 //!   from Portal's own pages: `Sec-Fetch-Site` same-origin or none, and an
-//!   `Origin`, when there is one, naming the same host. The tray launcher and
-//!   the cast helper send neither header.
+//!   `Origin`, when there is one, naming the same host. Older browsers show
+//!   their source in `Origin` or `Referer`. The tray and cast helper send
+//!   neither header.
 //! - Some reads change things too: a browse runs the add-on and notes titles
 //!   in the library, and a prompt check starts Kodi. A browser read of the
 //!   API from another site is refused, except what a Cast TV loads from its
@@ -66,18 +67,23 @@ pub(crate) async fn same_site(request: Request, next: Next) -> Response {
         return crate::fail(StatusCode::FORBIDDEN, detail).into_response();
     }
     let mut response = next.run(request).await;
+    add_security_headers(response.headers_mut());
+    response
+}
+
+fn add_security_headers(headers: &mut HeaderMap) {
     // Pages are open to other sites' reads, so another site must not put the
     // dashboard in a frame and trick a click on this PC's controls.
-    let headers = response.headers_mut();
     headers.insert(
         axum::http::header::X_FRAME_OPTIONS,
         axum::http::HeaderValue::from_static("DENY"),
     );
-    headers.insert(
+    // Browsers enforce every CSP header. Keep stricter policies set by routes
+    // such as the sandbox on proxied SVG responses.
+    headers.append(
         axum::http::header::CONTENT_SECURITY_POLICY,
         axum::http::HeaderValue::from_static("frame-ancestors 'none'"),
     );
-    response
 }
 
 fn extra_hosts() -> &'static [String] {
@@ -134,12 +140,12 @@ fn check(
         if open_read(path) {
             return Ok(());
         }
-        if foreign || (site.is_none() && !own_read(headers, host)) {
+        if foreign || (site.is_none() && !own_request(headers, host)) {
             return Err(REFUSED_READ);
         }
         return Ok(());
     }
-    if foreign {
+    if foreign || (site.is_none() && !own_request(headers, host)) {
         return Err(REFUSED_SITE);
     }
     if let Some(origin) = headers.get(header::ORIGIN) {
@@ -159,11 +165,11 @@ fn names_host(url: &str, host: Option<&str>) -> bool {
     matches!((authority, host), (Some(named), Some(host)) if named.eq_ignore_ascii_case(host))
 }
 
-/// An API read without `Sec-Fetch-Site` (older browsers and TVs) must name
+/// An API request without `Sec-Fetch-Site` (older browsers and TVs) must name
 /// Portal's own page in `Origin` or `Referer`. One with neither is only
 /// taken from a client that is no browser (the tray launcher, scripts): a
 /// page can drop its Referer but cannot change the browser's User-Agent.
-fn own_read(headers: &HeaderMap, host: Option<&str>) -> bool {
+fn own_request(headers: &HeaderMap, host: Option<&str>) -> bool {
     let text = |name: header::HeaderName| {
         headers
             .get(name)

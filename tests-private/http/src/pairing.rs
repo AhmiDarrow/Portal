@@ -32,15 +32,18 @@ fn a_number_typed_on_this_pc_pairs_the_device_once() {
     let started = pairing.start(tv, "TV".into()).unwrap();
     assert_eq!(started.code.len(), 6);
     assert!(started.code.bytes().all(|byte| byte.is_ascii_digit()));
-    assert_eq!(pairing.status(&started.ticket), Ok(None));
+    assert_eq!(pairing.status(tv, &started.ticket), Ok(None));
     assert!(pairing.approve("000000x").is_err() || started.code == "000000");
     let spaced = format!("{} {}", &started.code[..3], &started.code[3..]);
     assert_eq!(pairing.approve(&spaced).unwrap(), "TV");
     // The same number does not pair a second device.
     assert!(pairing.approve(&started.code).is_err());
-    let key = pairing.status(&started.ticket).unwrap().unwrap();
+    assert_eq!(pairing.list().len(), 1);
+    assert!(Pairing::open(&dir).list().is_empty());
+    assert_eq!(pairing.status(lan(21), &started.ticket), Err(StatusError::Expired));
+    let key = pairing.status(tv, &started.ticket).unwrap().unwrap();
     // The key is handed out once.
-    assert!(pairing.status(&started.ticket).is_err());
+    assert!(pairing.status(tv, &started.ticket).is_err());
     assert!(pairing.allowed(tv, &with_cookie(&key)));
     assert!(!pairing.allowed(tv, &with_cookie(&"0".repeat(64))));
     let saved = std::fs::read_to_string(dir.join("devices.json")).unwrap();
@@ -50,9 +53,9 @@ fn a_number_typed_on_this_pc_pairs_the_device_once() {
     let again = Pairing::open(&dir);
     assert!(again.allowed(tv, &with_cookie(&key)));
     let id = again.list()[0].id.clone();
-    assert!(again.remove(&id));
+    assert!(again.remove(&id).unwrap());
     assert!(!again.allowed(tv, &with_cookie(&key)));
-    assert!(!again.remove(&id));
+    assert!(!again.remove(&id).unwrap());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -68,13 +71,13 @@ fn this_pc_never_pairs_and_one_address_cannot_flood() {
     }
     // One more replaces that address's oldest number, never anyone else's.
     assert!(pairing.start(phone, "Phone".into()).is_ok());
-    assert!(pairing.status(&first.ticket).is_err());
+    assert!(pairing.status(phone, &first.ticket).is_err());
     assert!(pairing.start(lan(31), "Phone".into()).is_ok());
     // A proxy on this PC passing a request along is not this PC.
     let mut proxied = HeaderMap::new();
     proxied.insert("x-forwarded-for", "203.0.113.5".parse().unwrap());
     assert!(!pairing.allowed(SocketAddr::from(([127, 0, 0, 1], 1)), &proxied));
-    assert!(pairing.status("not-a-ticket").is_err());
+    assert!(pairing.status(phone, "not-a-ticket").is_err());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -159,7 +162,51 @@ fn other_devices_may_watch_and_cast_but_change_nothing_else() {
         (&get, "/api/devices"),
         (&delete, "/api/devices/abc"),
         (&post, "/api/some-new-route"),
+        (&get, "/api/some-new-route"),
+        (&Method::HEAD, "/api/pair/status"),
+        (&Method::HEAD, "/api/app/encoder"),
     ] {
         assert!(!remote_may(method, path), "{method} {path}");
     }
+}
+
+#[test]
+fn removing_an_uncollected_approval_cancels_the_ticket() {
+    let dir = scratch("cancel-approval");
+    let pairing = Pairing::open(&dir);
+    let tv = lan(22);
+    let started = pairing.start(tv, "TV".into()).unwrap();
+    pairing.approve(&started.code).unwrap();
+    let id = pairing.list()[0].id.clone();
+    assert!(pairing.remove(&id).unwrap());
+    assert!(pairing.list().is_empty());
+    assert_eq!(pairing.status(tv, &started.ticket), Err(StatusError::Expired));
+    assert!(Pairing::open(&dir).list().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn pairing_collection_and_removal_report_save_failures() {
+    let dir = scratch("failed-save");
+    let pairing = Pairing::open(&dir);
+    let tv = lan(23);
+    let started = pairing.start(tv, "TV".into()).unwrap();
+    pairing.approve(&started.code).unwrap();
+    let unavailable = dir.join("devices.json.part");
+    std::fs::create_dir(&unavailable).unwrap();
+    assert_eq!(pairing.status(tv, &started.ticket), Err(StatusError::Save));
+    assert!(Pairing::open(&dir).list().is_empty());
+
+    std::fs::remove_dir(&unavailable).unwrap();
+    let key = pairing.status(tv, &started.ticket).unwrap().unwrap();
+    let id = pairing.list()[0].id.clone();
+    std::fs::create_dir(&unavailable).unwrap();
+    assert!(pairing.remove(&id).is_err());
+    assert!(pairing.allowed(tv, &with_cookie(&key)));
+    assert!(Pairing::open(&dir).allowed(tv, &with_cookie(&key)));
+
+    std::fs::remove_dir(&unavailable).unwrap();
+    assert!(pairing.remove(&id).unwrap());
+    assert!(!Pairing::open(&dir).allowed(tv, &with_cookie(&key)));
+    let _ = std::fs::remove_dir_all(dir);
 }

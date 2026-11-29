@@ -1,8 +1,8 @@
 //! Watching a Chromecast-type device while Portal casts to it.
 //!
 //! The cast helper's `watch` command keeps one connection to the device and
-//! prints its media status every few seconds, so there is one Python process
-//! per cast rather than one per look. `Tracker` reads those lines and decides
+//! prints its media status every few seconds over the shared helper process.
+//! `Tracker` reads those lines and decides
 //! when the item has finished. When it has, Autoplay next is on, and the job
 //! has a next episode, `drive` starts that episode's play job here in the
 //! service and casts it to the same device, so it works with the dashboard
@@ -14,7 +14,6 @@ use std::future::Future;
 use std::time::Duration;
 
 use portal_api::{NextItem, PlayJob, PlayKind, PlayRequest, ProgressReport, Quality, TitleKind};
-use serde::Serialize;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -139,31 +138,15 @@ impl Ending {
     }
 }
 
-/// What the dashboard shows for a device cast.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum DeviceState {
-    Starting,
-    Playing,
-    Paused,
-    Buffering,
-    Idle,
-    /// Starting the next episode.
-    Next,
-    Ended,
-    Stopped,
-    Failed,
-}
+pub(crate) use portal_api::CastDeviceState as DeviceState;
 
-impl DeviceState {
-    pub(crate) fn from_status(status: &DeviceStatus) -> Self {
-        match status.state.as_str() {
-            "PLAYING" => Self::Playing,
-            "PAUSED" => Self::Paused,
-            "BUFFERING" => Self::Buffering,
-            "IDLE" => Self::Idle,
-            _ => Self::Starting,
-        }
+pub(crate) fn state_from_status(status: &DeviceStatus) -> DeviceState {
+    match status.state.as_str() {
+        "PLAYING" => DeviceState::Playing,
+        "PAUSED" => DeviceState::Paused,
+        "BUFFERING" => DeviceState::Buffering,
+        "IDLE" => DeviceState::Idle,
+        _ => DeviceState::Starting,
     }
 }
 
@@ -624,7 +607,7 @@ async fn observe<B: Backend>(
                     backend.publish(
                         gen,
                         Update::Status {
-                            state: DeviceState::from_status(&status),
+                            state: state_from_status(&status),
                             position,
                             duration,
                             volume: status.volume,

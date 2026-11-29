@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Portal</title>
+<script>
+  (async function () {
+    // Version 1 Wasm module whose function evaluates i8x16.splat.
+    var simd = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0,
+      10, 9, 1, 7, 0, 65, 0, 253, 15, 26, 11];
+    var cast = /^#\/?cast(?:\/|$)/.test(location.hash);
+    var modern = typeof WebAssembly === "object" && typeof WebAssembly.validate === "function" &&
+      WebAssembly.validate(new Uint8Array(simd));
+    if (modern && !cast && navigator.serviceWorker) {
+      // The worker serves its own cached dashboard. Give an installed update time to
+      // activate before opening that dashboard from Portal's uncached launch page.
+      var timer;
+      try {
+        await Promise.race([
+          (async function () {
+            var registration = await navigator.serviceWorker.getRegistration("/next/");
+            if (!registration) return;
+            await registration.update();
+            var worker = registration.installing || registration.waiting || registration.active;
+            if (!worker || worker.state === "activated" || worker.state === "redundant") return;
+            await new Promise(function (resolve) {
+              worker.addEventListener("statechange", function () {
+                if (worker.state === "activated" || worker.state === "redundant") resolve();
+              });
+            });
+          }()),
+          new Promise(function (resolve) { timer = setTimeout(resolve, 10000); })
+        ]);
+      } catch (_) {
+        // Opening the dashboard still works when service workers are unavailable.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    location.replace((modern && !cast ? "/next/" : "/legacy/") + location.search + location.hash);
+  }());
+</script>
+<a href="/legacy/">Open the classic Portal dashboard</a>
+</html>

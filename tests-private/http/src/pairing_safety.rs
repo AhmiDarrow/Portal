@@ -34,7 +34,7 @@ fn a_devices_file_that_cannot_be_read_is_never_saved_over() {
     drop(lock);
     assert!(pairing.lock().devices.is_empty());
     // A save later in the run (a device seen, one paired) must not wipe it.
-    pairing.save(&[]);
+    assert!(pairing.save(&[]).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), PAIRED);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -61,7 +61,7 @@ fn a_damaged_devices_file_is_set_aside_and_a_save_starts_a_new_one() {
         .collect();
     assert_eq!(aside.len(), 1);
     assert_eq!(std::fs::read_to_string(aside[0].path()).unwrap(), "[{");
-    pairing.save(&[]);
+    pairing.save(&[]).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
     let _ = std::fs::remove_dir_all(&dir);
 }
