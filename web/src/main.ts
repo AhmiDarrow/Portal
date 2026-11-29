@@ -54,7 +54,7 @@ import { RESTART_TEXT, restartPortal, wireAppMenu } from "./appmenu";
 import { syncCast } from "./cast";
 import { plainSettingLabel, settingsAddon } from "./settings-link";
 import { currentTheme, mountThemes, setTheme, themeMenu, type ThemeId } from "./themes";
-import { DEFAULT_FONTS, FONTS, applyFonts, fonts, setFonts, type FontId } from "./fonts";
+import { DEFAULT_FONTS, FONTS, applyFonts, fonts, setFonts, type FontId, type SubtitleSize } from "./fonts";
 import { QUALITIES, isQuality, prefs, setPrefs } from "./prefs";
 import { showPairing } from "./pair";
 import { cleanEpisodeTitle, episodeCode } from "./titles";
@@ -134,8 +134,11 @@ const PAGE_TITLES: Record<string, string> = {
   source: "Source",
   settings: "Add-on settings",
   server: "Settings",
+  about: "About Portal",
   cast: "TV",
 };
+
+declare const __PORTAL_VERSION__: string;
 
 const WATCHLIST_EMPTY = "Nothing on your watchlist yet. Use the Watchlist button on any movie or show to add it.";
 const BOOKMARKS_EMPTY = "No bookmarks yet. Use the Bookmark button on any movie, show or episode to keep it here.";
@@ -368,6 +371,27 @@ async function render(): Promise<void> {
     } else if (here.page === "source") await renderSource(token);
     else if (here.page === "settings") await renderSettings(token, here.id);
     else if (here.page === "server") await renderServer(token);
+    else if (here.page === "about") main!.innerHTML = `
+      <h1>About Portal</h1>
+      <section class="server-card portal-about">
+        <img class="portal-about-mark" src="${new URL("../../crates/web-app/assets/icon.svg", import.meta.url).href}" alt="" width="48" height="48">
+        <div>
+          <h2>Portal</h2>
+          <p>Hi I'm Ahmi, hope this helps!</p>
+          <p class="muted">Portal turns a Kodi video add-on into a browser dashboard with a watchlist, bookmarks, and playback that picks up where you left off.</p>
+          <p class="muted">Version ${esc(__PORTAL_VERSION__)} · by Ahmi Darrow · MIT</p>
+          <p class="portal-about-links">
+            <a href="https://github.com/AhmiDarrow" target="_blank" rel="noopener">GitHub profile</a>
+            <a href="https://github.com/AhmiDarrow/Portal" target="_blank" rel="noopener">Project repo</a>
+            <a href="https://github.com/AhmiDarrow/Portal/releases" target="_blank" rel="noopener">Releases</a>
+            <a href="https://www.patreon.com/cw/AhmiDarrow" target="_blank" rel="noopener">Patreon</a>
+            <a href="https://github.com/AhmiDarrow/Portal/blob/master/LICENSE" target="_blank" rel="noopener">MIT License</a>
+          </p>
+          <p><a href="https://github.com/AhmiDarrow/RemedyUI" target="_blank" rel="noopener">Main dashboard built with RemedyUI</a></p>
+          <p>"Hope this helps" - Ahmi</p>
+        </div>
+      </section>
+      ${isRemote() ? "" : updateSection()}`;
     else main!.innerHTML = `<h1>Page not found</h1><p class="muted">Portal has no page at this address. <a href="#/">Back to Home</a></p>`;
   } catch (err) {
     if (token !== renderToken) return;
@@ -2875,6 +2899,8 @@ function lookSection(): string {
       ${selectRow("look-theme", "Theme", themeMenu.map((item): [string, string] => [item.id, item.name]), currentTheme())}
       ${selectRow("look-text", "Text font", faces, chosen.text)}
       ${selectRow("look-headings", "Heading font", faces, chosen.headings)}
+      ${selectRow("look-subtitles", "Subtitle font", faces, chosen.subtitles)}
+      ${selectRow("look-subtitle-size", "Subtitle size", [["small", "Small"], ["medium", "Medium"], ["large", "Large"]], chosen.subtitleSize)}
       <div class="font-sample" aria-hidden="true">
         <p class="font-sample-head">Continue watching</p>
         <p>Season 2 · Episode 5 — 42 min left. Àéîõü Ωμέγα Привет 0123456789</p>
@@ -2891,6 +2917,8 @@ function wireLook(): void {
   wireSelect("look-theme", (value) => setTheme(value as ThemeId));
   wireSelect("look-text", (value) => setFonts({ text: value as FontId }));
   wireSelect("look-headings", (value) => setFonts({ headings: value as FontId }));
+  wireSelect("look-subtitles", (value) => setFonts({ subtitles: value as FontId }));
+  wireSelect("look-subtitle-size", (value) => setFonts({ subtitleSize: value as SubtitleSize }));
 }
 
 function playbackSection(): string {

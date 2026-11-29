@@ -25,7 +25,7 @@ use remedy_ui::widgets as w;
 use remedy_ui::{El, Ui};
 
 use crate::api::{self, shown_detail, ApiError};
-use crate::fonts::{FontId, Fonts};
+use crate::fonts::{FontId, Fonts, SubtitleSize};
 use crate::pages::Page;
 use crate::prefs::{self, Patch};
 use crate::theme::{self, mix, Look};
@@ -300,6 +300,8 @@ fn app_menu_items(ctx: &Ctx, s: State, local: bool) -> Vec<w::MenuItem> {
 
     let home = ctx.router.clone();
     let settings = ctx.router.clone();
+    let about = ctx.router.clone();
+    let open_about = MenuItem::new("About Portal", move || about.push(&Page::About.path()));
     let open_settings = MenuItem::new("Open settings", move || {
         super::player::pause_and_minimize();
         settings.push(&Page::Server.path());
@@ -307,6 +309,7 @@ fn app_menu_items(ctx: &Ctx, s: State, local: bool) -> Vec<w::MenuItem> {
     let mut items = vec![MenuItem::new("Open Portal", move || home.push(&Page::Home.path()))];
     if !local {
         items.push(open_settings);
+        items.push(open_about);
         return items;
     }
     let a = s.app;
@@ -348,6 +351,7 @@ fn app_menu_items(ctx: &Ctx, s: State, local: bool) -> Vec<w::MenuItem> {
             Err(e) => activity.notice(&shown_detail(&e)),
         });
     }));
+    items.push(open_about);
     items.push(MenuItem::separator());
     let c = ctx.clone();
     items.push(MenuItem::check("Start with Windows",
@@ -504,6 +508,44 @@ fn paint(ui: &Ui, ctx: &Ctx, s: State, root: &El) {
 }
 
 // ---- Pieces ----
+
+pub(crate) fn about(ui: &Ui, ctx: &Ctx) -> El {
+    let links = [
+        ("GitHub profile", "https://github.com/AhmiDarrow"),
+        ("Project repo", "https://github.com/AhmiDarrow/Portal"),
+        ("Releases", "https://github.com/AhmiDarrow/Portal/releases"),
+        ("Patreon", "https://www.patreon.com/cw/AhmiDarrow"),
+        ("MIT License", "https://github.com/AhmiDarrow/Portal/blob/master/LICENSE"),
+    ].into_iter().fold(w::wrap(ui).gap(16.0), |row, (label, url)| {
+        let app = ctx.app.clone();
+        row.child(w::link(ui, label, move || app.open_url(url, |_| {})))
+    });
+    let mark = remedy_ui::svg::icon(
+        ui,
+        std::sync::Arc::from(include_bytes!("../../assets/icon.svg").as_slice()),
+        48.0,
+        "",
+    ).layout(|l| l.shrink = 0.0);
+    let app = ctx.app.clone();
+    let words = w::column(ui).gap(8.0).grow(1.0)
+        .child(w::heading(ui, 2, "Portal"))
+        .child(w::text(ui, "Hi I'm Ahmi, hope this helps!"))
+        .child(muted(ui, "Portal turns a Kodi video add-on into a browser dashboard with a watchlist, bookmarks, and playback that picks up where you left off."))
+        .child(muted(ui, concat!("Version ", env!("CARGO_PKG_VERSION"), " · by Ahmi Darrow · MIT")))
+        .child(links)
+        .child(w::link(ui, "Built with RemedyUI", move || {
+            app.open_url("https://github.com/AhmiDarrow/RemedyUI", |_| {});
+        }))
+        .child(w::text(ui, "\"Hope this helps\" - Ahmi"));
+    let profile = ui.el("p_server_card").column().fill_width()
+        .child(w::row(ui).align(Align::Start).gap(16.0).child(mark).child(words));
+    let me = ctx.me;
+    crate::widgets::page::placeholder(ui, "About Portal")
+        .child(profile)
+        .child(when(update_card(ui, ctx, State::new()), move || {
+            me.with(|view| view.as_ref().is_some_and(|view| view.this_pc))
+        }))
+}
 
 /// `.server-card`: a raised card with its `h2`.
 fn card(ui: &Ui, title: &str) -> El {
@@ -718,15 +760,15 @@ fn look_card(ui: &Ui, ctx: &Ctx) -> El {
     let faces: Vec<String> = FontId::ALL.iter().map(|f| f.name().to_owned()).collect();
     let at = |id: FontId| FontId::ALL.iter().position(|x| *x == id).unwrap_or(0);
     let app = ctx.app.clone();
-    let a2 = app.clone();
-    let pick_font = move |text: bool, i: usize| {
+    let pick_font = move |field: fn(&mut Fonts) -> &mut FontId, i: usize| {
         let id = FontId::ALL[i.min(FontId::ALL.len() - 1)];
         if id == FontId::System {
-            crate::fonts::load_system(&a2);
+            crate::fonts::load_system(&app);
         }
-        f.update(|v| if text { v.text = id } else { v.headings = id });
+        f.update(|v| *field(v) = id);
     };
     let p2 = pick_font.clone();
+    let p3 = pick_font.clone();
     let sample = ui
         .el("p_font_sample")
         .column()
@@ -747,8 +789,14 @@ fn look_card(ui: &Ui, ctx: &Ctx) -> El {
             move || theme::MENU.iter().position(|c| c.id == t.get()).unwrap_or(0),
             move |i| t.set(theme::MENU[i.min(theme::MENU.len() - 1)].id.to_owned()),
         ))
-        .child(select_row(ui, "Text font", true, faces.clone(), move || at(f.get().text), move |i| pick_font(true, i)))
-        .child(select_row(ui, "Heading font", true, faces, move || at(f.get().headings), move |i| p2(false, i)))
+        .child(select_row(ui, "Text font", true, faces.clone(), move || at(f.get().text), move |i| pick_font(|v| &mut v.text, i)))
+        .child(select_row(ui, "Heading font", true, faces.clone(), move || at(f.get().headings), move |i| p2(|v| &mut v.headings, i)))
+        .child(select_row(ui, "Subtitle font", true, faces, move || at(f.get().subtitles), move |i| p3(|v| &mut v.subtitles, i)))
+        .child(select_row(
+            ui, "Subtitle size", true, ["Small", "Medium", "Large"].map(str::to_owned).to_vec(),
+            move || SubtitleSize::ALL.iter().position(|size| *size == f.get().subtitle_size).unwrap_or(1),
+            move |i| f.update(|v| v.subtitle_size = SubtitleSize::ALL[i.min(SubtitleSize::ALL.len() - 1)]),
+        ))
         .child(sample)
         .child(row(ui, false).child(button(ui, "Use Portal's fonts", move || f.set(Fonts::default()))))
 }

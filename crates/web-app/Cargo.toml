@@ -23,8 +23,8 @@ portable-codecs = []
 portal-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# Use the RemedyUI 1.3.1 checkout next to Portal.
-remedy-ui = { version = "=1.3.1", path = "../../../RemedyUI/crates/remedy-ui", features = ["web", "net", "widgets", "image", "svg", "playback", "webstorage", "i18n"] }
+# Use the RemedyUI checkout next to Portal during the port.
+remedy-ui = { path = "../../../RemedyUI/crates/remedy-ui", features = ["web", "net", "widgets", "image", "svg", "playback", "webstorage", "i18n"] }
 # Portal's faces: Remedy Sans (text), Ahmi Pixel (headings) and AhmiPrint, beside the
 # engine's Remedy Sans UI. Turning the features on here adds them to every window.
 remedy-ui-fonts = { path = "../../../RemedyUI/crates/remedy-ui-fonts", features = ["remedy-sans", "ahmi-pixel", "ahmi-print"] }

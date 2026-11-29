@@ -604,11 +604,11 @@ fn resize_grip(
     let start = initial.clone();
     let small = narrow.clone();
     ui.el("p_dock_resize")
-        .width(24.0)
-        .height(24.0)
+        .width(32.0)
+        .height(32.0)
         .layout(|l| {
             l.position = Position::Absolute;
-            l.inset = Insets { top: 2.0, start: 2.0, end: AUTO, bottom: AUTO };
+            l.inset = Insets { top: 12.0, start: AUTO, end: 12.0, bottom: AUTO };
             l.justify = Justify::Center;
             l.align_items = Align::Center;
         })
@@ -661,7 +661,16 @@ pub fn dock(d: &Dock) -> El {
     let i = d.inner();
     let ui = &i.ui;
     let player = i.player.clone();
-    let parts = PlayerParts::default().next_up_placement(NextUpPlacement::Corner).icons(player_icons).end(vec![pip_button(d)]).title(mini_head(d));
+    let fonts = d.0.ctx.fonts;
+    let parts = PlayerParts::default()
+        .caption_style(move || {
+            let fonts = fonts.get();
+            (fonts.subtitles.families(), fonts.subtitle_size.pixels())
+        })
+        .next_up_placement(NextUpPlacement::Corner)
+        .icons(player_icons)
+        .end(vec![pip_button(d)])
+        .title(mini_head(d));
     let widget = player_with(ui, &player, "Player", parts);
     let stage = ui.el("p_dock_stage").column().clip().child(widget.clone());
     let side_height = Signal::new(0.0_f32);
@@ -679,7 +688,7 @@ pub fn dock(d: &Dock) -> El {
     let dock_size = Signal::new((None::<f32>, None::<f32>));
     let window_width = i.ctx.width;
     let grip = resize_grip(ui, &root, dock_size, video_h, move || window_width.get_untracked().unwrap_or(0.0) <= NARROW);
-    let root = root.child(grip.clone());
+    let stage = stage.child(grip.clone());
     let stage_w = Signal::new(0.0_f32);
     let sw = stage_w;
     let stage = stage.on_resize(move |s| {
@@ -924,8 +933,10 @@ pub fn dock(d: &Dock) -> El {
 pub fn rules(s: &mut StyleSheet, k: &Look) {
     let clear = Color::TRANSPARENT;
     let black = Color::BLACK;
-    s.rule("p_dock_resize", None, States::NONE, StylePatch::default().background(k.raised).foreground(k.muted).radius(5.0));
-    s.rule("p_dock_resize", None, States::HOVER, StylePatch::default().foreground(k.text));
+    s.rule("p_dock_resize", None, States::NONE, StylePatch::default().background(black.with_alpha(0.55)).foreground(Color::WHITE).radius(8.0));
+    for state in [States::HOVER, States::FOCUS_VISIBLE] {
+        s.rule("p_dock_resize", None, state, StylePatch::default().background(black.with_alpha(0.85)));
+    }
     // .dock.open: the raised surface, a hairline, 18 px corners, a deep shadow.
     s.rule(
         "p_dock",

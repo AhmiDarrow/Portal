@@ -83,7 +83,12 @@ pub fn config() -> AppConfig {
 
 /// Starts the app (in a page: returns at once and the browser drives it).
 pub fn start() {
-    if let Err(e) = remedy_ui::run(config(), shell::app) {
+    let config = config();
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    // Browser GPU compositing can leave decoded video black. Use the software
+    // compositor for the whole window, including when the player first opens.
+    let config = config.cpu_only();
+    if let Err(e) = remedy_ui::run(config, shell::app) {
         eprintln!("Portal could not start: {e}");
     }
 }

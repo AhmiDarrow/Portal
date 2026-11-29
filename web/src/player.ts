@@ -1235,7 +1235,6 @@ function startTicker(token: number): void {
   ticker = window.setInterval(() => {
     if (token !== generation) return;
     void postProgress(false).catch(() => undefined);
-    void refreshNext(token);
     void heartbeat(token);
   }, 8000);
 }
@@ -1246,31 +1245,26 @@ function startTicker(token: number): void {
  */
 async function heartbeat(token: number): Promise<void> {
   const id = currentJob;
-  if (!id || !attached || castMode || skipping) return;
+  if (!id) return;
+  const checkFailure = attached && !castMode && !skipping;
+  let refreshNext = false;
+  if (!currentNext?.file && nextAsked !== id) {
+    const left = progressDuration() - sourcePosition();
+    refreshNext = left > 0 && left <= 90;
+  }
+  if (!checkFailure && !refreshNext) return;
+  if (refreshNext) nextAsked = id;
   const job = await api.job(id).catch(() => null);
-  if (token !== generation || currentJob !== id || skipping) return;
-  if (job?.state === "failed" && job.error) setStatus(job.error);
+  if (!job || token !== generation || currentJob !== id) return;
+  if (checkFailure && !skipping && job.state === "failed" && job.error) setStatus(job.error);
+  if (refreshNext && job.next?.file) {
+    currentNext = job.next;
+    paintNext();
+  }
 }
 
 /** The job last asked for a next episode found after it started. */
 let nextAsked = "";
-
-/**
- * A season's last episode starts without a next one; Portal lists the next
- * season while it plays. Asked once, near the end, so the up-next card and
- * Next carry on into it.
- */
-async function refreshNext(token: number): Promise<void> {
-  const id = currentJob;
-  if (!id || currentNext?.file || nextAsked === id) return;
-  const left = progressDuration() - sourcePosition();
-  if (!(left > 0 && left <= 90)) return;
-  nextAsked = id;
-  const next = await jobNext(id);
-  if (token !== generation || currentJob !== id || !next) return;
-  currentNext = next;
-  paintNext();
-}
 
 async function jobNext(id: string): Promise<NextItem | null> {
   try {

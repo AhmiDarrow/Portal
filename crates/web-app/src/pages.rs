@@ -25,6 +25,7 @@ pub enum Page {
     AddonSettings(String),
     /// Portal's own settings ("Settings" in the nav).
     Server,
+    About,
     /// The TV-browser receiver; it stays on the old UI.
     Cast,
     NotFound,
@@ -53,6 +54,7 @@ impl Page {
             Some("source") => Page::Source,
             Some("settings") => Page::AddonSettings(rest()),
             Some("server") => Page::Server,
+            Some("about") => Page::About,
             Some("cast") => Page::Cast,
             Some(_) => Page::NotFound,
         }
@@ -72,6 +74,7 @@ impl Page {
             Page::Source => "/source".into(),
             Page::AddonSettings(id) => format!("/settings/{}", encode(id)),
             Page::Server => "/server".into(),
+            Page::About => "/about".into(),
             Page::Cast => "/cast".into(),
             Page::NotFound => "/".into(),
         }
@@ -90,6 +93,7 @@ impl Page {
             Page::Source => "Source",
             Page::AddonSettings(_) => "Add-on settings",
             Page::Server => "Settings",
+            Page::About => "About Portal",
             Page::Cast => "TV",
             Page::NotFound => "Portal",
         }

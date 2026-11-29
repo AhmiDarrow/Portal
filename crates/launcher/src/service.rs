@@ -793,6 +793,7 @@ fn spawn_service(port: u16) -> Result<Child, String> {
     let mut command = Command::new(&exe);
     command
         .current_dir(install_dir()?)
+        .env("PORTAL_LOG_FILE", log_path())
         .stdin(Stdio::null())
         .stdout(stdout)
         .stderr(stderr);

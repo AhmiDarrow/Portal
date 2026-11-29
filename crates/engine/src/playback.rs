@@ -484,24 +484,7 @@ impl Player {
                 if self.gone(&job_id) {
                     return Ok(());
                 }
-                if request.manual_links {
-                    // Some add-ons list sources as a folder with
-                    // Container.Update, which does nothing on Kodi's home
-                    // screen. On the Videos screen the folder opens, and the
-                    // job hands it to the page to browse. Start from the
-                    // top: still showing the last source folder, the same
-                    // folder opening again would not count as opened.
-                    // A leftover resolve dialog refuses this activate.
-                    dismiss_leftover_modals(&client).await;
-                    let _ = rpc(
-                        &client,
-                        "GUI.ActivateWindow",
-                        json!({"window": "videos", "parameters": ["sources://video/"]}),
-                        Duration::from_secs(5),
-                    )
-                    .await;
-                }
-                drive_player(&client, &media, &|| self.gone(&job_id)).await?
+                drive_player(&client, &media, request.manual_links, &|| self.gone(&job_id)).await?
             };
             tracing::info!(
                 job = %job_id,
@@ -900,8 +883,8 @@ impl Player {
         }
         tracing::info!(
             job = %job_id,
-            seconds = begun.elapsed().as_secs(),
-            "The stream's first part is ready"
+            elapsed_ms = begun.elapsed().as_millis() as u64,
+            "The startup buffer is ready"
         );
         let mut position = at as f64;
         if copied_from_keyframe(at, plan.as_ref()) {
@@ -1858,6 +1841,7 @@ fn changed_plugin(requested: &str, previous: &str, folder: &str) -> bool {
 async fn drive_player(
     client: &KodiClient,
     file: &str,
+    manual_links: bool,
     cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<Resolved, EngineError> {
     let started = Instant::now();
@@ -1866,11 +1850,12 @@ async fn drive_player(
     let mut cap = resolve_cap(started, waited);
     let mut prompt_open = false;
     let cancels = crate::prompts::CANCELS.load(Ordering::SeqCst);
-    let previous = info_label(client, "Container.FolderPath")
-        .await
-        .unwrap_or_default();
     let muted = application_muted(client).await.unwrap_or(false);
+    let sound_mode = kodi_gui_sound_mode(client).await;
     let result = async {
+        if sound_mode.is_some_and(|mode| mode != 0) {
+            set_kodi_gui_sound_mode(client, 0).await;
+        }
         rpc(
             client,
             "Application.SetMute",
@@ -1882,6 +1867,20 @@ async fn drive_player(
         // An add-on's resolve window can still be modal after the player stops,
         // and the next ActivateWindow or Player.Open is then refused.
         dismiss_leftover_modals(client).await;
+        if manual_links {
+            // Some add-ons open their source folder with Container.Update.
+            // Start at Videos so the folder opens even from Kodi's home screen.
+            let _ = rpc(
+                client,
+                "GUI.ActivateWindow",
+                json!({"window": "videos", "parameters": ["sources://video/"]}),
+                Duration::from_secs(5),
+            )
+            .await;
+        }
+        let previous = info_label(client, "Container.FolderPath")
+            .await
+            .unwrap_or_default();
         // Portal seeks the resolved file itself. Leaving resume unset makes
         // Kodi open its own resume dialog, and both Play and Resume then wait
         // on a question the page cannot show when the labels are empty.
@@ -2031,6 +2030,9 @@ async fn drive_player(
     }
     .await;
     stop_players(client).await;
+    if result.is_err() {
+        dismiss_progress(client).await;
+    }
     let _ = rpc(
         client,
         "Application.SetMute",
@@ -2038,8 +2040,8 @@ async fn drive_player(
         Duration::from_secs(8),
     )
     .await;
-    if result.is_err() {
-        dismiss_progress(client).await;
+    if let Some(mode) = sound_mode.filter(|mode| *mode != 0) {
+        set_kodi_gui_sound_mode(client, mode).await;
     }
     result
 }
@@ -2392,6 +2394,29 @@ async fn application_muted(client: &KodiClient) -> Option<bool> {
     .await
     .ok()?;
     value.get("muted").and_then(Value::as_bool)
+}
+
+const KODI_GUI_SOUND_MODE: &str = "audiooutput.guisoundmode";
+
+async fn kodi_gui_sound_mode(client: &KodiClient) -> Option<i64> {
+    let setting = rpc(
+        client,
+        "Settings.GetSettingValue",
+        json!({"setting": KODI_GUI_SOUND_MODE}),
+        Duration::from_secs(2),
+    )
+    .await
+    .ok()?;
+    setting.get("value")?.as_i64()
+}
+
+async fn set_kodi_gui_sound_mode(client: &KodiClient, mode: i64) {
+    let _ = rpc(
+        client,
+        "Settings.SetSettingValue",
+        json!({"setting": KODI_GUI_SOUND_MODE, "value": mode}),
+        Duration::from_secs(2),
+    ).await;
 }
 
 async fn active_players(client: &KodiClient) -> Result<Vec<Value>, EngineError> {
@@ -3446,6 +3471,8 @@ async fn wait_for_segment_within(
         if let Some(depth) = playlist_depth(playlist) {
             if depth.segments > 0 && first_segment.is_none() {
                 first_segment = Some(Instant::now());
+                tracing::debug!(segments = depth.segments, buffered_seconds = depth.seconds,
+                    "The first HLS segment is available");
             }
             let since_first = first_segment.map(|seen| seen.elapsed());
             if runway_ready(&depth, since_first) {
@@ -3486,6 +3513,9 @@ fn lock_child(child: &Mutex<Child>) -> std::sync::MutexGuard<'_, Child> {
 /// Less than this, and the player sits on the newest segment: one slow
 /// piece then looks like the stream died.
 const START_RUNWAY: f64 = 12.0;
+/// Three complete segments give fast sources enough headroom to start early.
+const FAST_START_RUNWAY: f64 = 6.0;
+const FAST_START_WINDOW: Duration = Duration::from_secs(2);
 /// After the first segment, do not hold a slow source for the whole minute.
 const START_GRACE: Duration = Duration::from_secs(8);
 
@@ -3535,7 +3565,12 @@ fn runway_ready(depth: &PlaylistDepth, since_first: Option<Duration>) -> bool {
     if depth.ended || depth.seconds + 0.05 >= START_RUNWAY {
         return true;
     }
-    since_first.is_some_and(|elapsed| elapsed >= START_GRACE)
+    since_first.is_some_and(|elapsed| {
+        elapsed >= START_GRACE
+            || (depth.segments >= 3
+                && depth.seconds + 0.05 >= FAST_START_RUNWAY
+                && elapsed <= FAST_START_WINDOW)
+    })
 }
 
 /// The first eight subtitle streams that can become WebVTT, each with its

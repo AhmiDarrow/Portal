@@ -381,6 +381,10 @@ h3 { font-size: 16px; line-height: 1.4; }
   border-radius: var(--radius);
 }
 
+.portal-about { display: flex; align-items: flex-start; gap: 1rem; }
+.portal-about-mark { flex: none; }
+.portal-about-links { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; }
+
 .card {
   display: flex;
   flex-direction: column;
@@ -1803,13 +1807,24 @@ body.cast-mode > #prompt {
 .cast-page #cast-episode[hidden] { display: none; }
 .cast-page .dock-side { justify-content: flex-start; gap: 0.75rem; }
 .cast-page.is-playing .cast-banner { display: none; }
-/* Subtitles are read from across the room. */
-.cast-page video::cue {
-  font-size: clamp(1.4rem, 4.4vh, 3.2rem);
+video::cue {
+  font-family: var(--subtitle-font, "AhmiPrint", Georgia, serif);
+  font-size: var(--subtitle-size, 28px);
   line-height: 1.25;
   color: #fff;
   background: rgba(0, 0, 0, 0.6);
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+}
+:root[data-subtitle-size="small"] {
+  --subtitle-size: 20px;
+  --cast-subtitle-size: clamp(20px, 3.3vh, 2.4rem);
+}
+:root[data-subtitle-size="large"] {
+  --subtitle-size: 38px;
+  --cast-subtitle-size: clamp(38px, 5.9vh, 4.25rem);
+}
+.cast-page video::cue {
+  font-size: var(--cast-subtitle-size, clamp(28px, 4.4vh, 3.2rem));
 }
 /* A subtitle that would not load says so on the picture for a moment. */
 .cast-page .player-stage.has-note .stage-status {

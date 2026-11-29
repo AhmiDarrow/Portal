@@ -214,10 +214,19 @@ fn serve_dashboards(mut app: Router, legacy: &std::path::Path, next: &std::path:
         .fallback_service(legacy_files);
     // Only the qualified release package should become the default. Older
     // preview builds stay available through their original /next/ address.
-    if has_next && next.join("remedy-webgl-worker.js").is_file() {
-        app = app.route("/", get(|| async {
-            axum::response::Html(include_str!("dashboard.html"))
-        }));
+    let release = next.join("portal-dashboard.release").is_file()
+        || next.join("remedy-webgl-worker.js").is_file();
+    if has_next && release && next.join("app_bg.wasm").is_file() {
+        // A new release gets a different service-worker scope. A worker from an
+        // earlier version cannot answer the new page or its bundled assets.
+        let path = concat!("/dashboard/", env!("CARGO_PKG_VERSION"), "/");
+        let launch = include_str!("dashboard.html").replace("@DASHBOARD@", path);
+        app = app
+            .nest_service(path, ServeDir::new(next).append_index_html_on_directories(true))
+            .route("/", get(move || {
+                let launch = launch.clone();
+                async { axum::response::Html(launch) }
+            }));
     }
     app
 }
@@ -247,8 +256,19 @@ fn compressible(
 
 fn main() {
     use std::io::IsTerminal;
+    use tracing_subscriber::fmt::writer::BoxMakeWriter;
+
+    let log = paths::env_path("PORTAL_LOG_FILE").and_then(|path| {
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+    });
+    let ansi = log.is_none() && std::io::stdout().is_terminal();
+    let writer = match log {
+        Some(file) => BoxMakeWriter::new(Mutex::new(file)),
+        None => BoxMakeWriter::new(std::io::stdout),
+    };
     tracing_subscriber::fmt()
-        .with_ansi(std::io::stdout().is_terminal())
+        .with_writer(writer)
+        .with_ansi(ansi)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),

@@ -24,9 +24,16 @@ export const FONTS: FontChoice[] = [
   { id: "system", name: "System default", stack: SYSTEM },
 ];
 
-export type Fonts = { text: FontId; headings: FontId };
+export type SubtitleSize = "small" | "medium" | "large";
 
-export const DEFAULT_FONTS: Fonts = { text: "remedy-sans", headings: "ahmi-pixel" };
+export type Fonts = { text: FontId; headings: FontId; subtitles: FontId; subtitleSize: SubtitleSize };
+
+export const DEFAULT_FONTS: Fonts = {
+  text: "remedy-sans",
+  headings: "ahmi-pixel",
+  subtitles: "ahmi-print",
+  subtitleSize: "medium",
+};
 
 const KEY = "portal-fonts";
 const IDS = new Set<string>(FONTS.map((font) => font.id));
@@ -46,6 +53,10 @@ function read(): Fonts {
     return {
       text: isFont(parsed.text) ? parsed.text : DEFAULT_FONTS.text,
       headings: isFont(parsed.headings) ? parsed.headings : DEFAULT_FONTS.headings,
+      subtitles: isFont(parsed.subtitles) ? parsed.subtitles : DEFAULT_FONTS.subtitles,
+      subtitleSize: parsed.subtitleSize === "small" || parsed.subtitleSize === "large"
+        ? parsed.subtitleSize
+        : DEFAULT_FONTS.subtitleSize,
     };
   } catch {
     return { ...DEFAULT_FONTS };
@@ -63,6 +74,8 @@ function paint(): void {
   else root.style.setProperty("--display", stack(current.headings));
   // Ahmi Pixel is sharp only at multiples of 8px; other faces size freely.
   root.dataset.headingFont = current.headings;
+  root.style.setProperty("--subtitle-font", stack(current.subtitles));
+  root.dataset.subtitleSize = current.subtitleSize;
 }
 
 export function fonts(): Fonts {

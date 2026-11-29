@@ -48,13 +48,38 @@ impl FontId {
     }
 }
 
-/// The two choices. A saved value that is not a known font keeps that field's default.
+/// A saved value that is not a known font keeps that field's default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fonts {
     #[serde(default = "text_default", deserialize_with = "or_text")]
     pub text: FontId,
     #[serde(default = "headings_default", deserialize_with = "or_headings")]
     pub headings: FontId,
+    #[serde(default = "subtitles_default", deserialize_with = "or_subtitles")]
+    pub subtitles: FontId,
+    #[serde(default, rename = "subtitleSize", deserialize_with = "or_subtitle_size")]
+    pub subtitle_size: SubtitleSize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitleSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl SubtitleSize {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    pub fn pixels(self) -> f32 {
+        match self {
+            Self::Small => 20.0,
+            Self::Medium => 28.0,
+            Self::Large => 38.0,
+        }
+    }
 }
 
 fn text_default() -> FontId {
@@ -63,6 +88,18 @@ fn text_default() -> FontId {
 
 fn headings_default() -> FontId {
     FontId::AhmiPixel
+}
+
+fn subtitles_default() -> FontId {
+    FontId::AhmiPrint
+}
+
+fn or_subtitles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<FontId, D::Error> {
+    Ok(FontId::deserialize(d).unwrap_or_else(|_| subtitles_default()))
+}
+
+fn or_subtitle_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SubtitleSize, D::Error> {
+    Ok(SubtitleSize::deserialize(d).unwrap_or_default())
 }
 
 fn or_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<FontId, D::Error> {
@@ -75,14 +112,19 @@ fn or_headings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<FontId, D::Erro
 
 impl Default for Fonts {
     fn default() -> Self {
-        Fonts { text: text_default(), headings: headings_default() }
+        Fonts {
+            text: text_default(),
+            headings: headings_default(),
+            subtitles: subtitles_default(),
+            subtitle_size: SubtitleSize::default(),
+        }
     }
 }
 
 impl Fonts {
-    /// Either face is "System default".
+    /// A face is "System default".
     pub fn uses_system(self) -> bool {
-        self.text == FontId::System || self.headings == FontId::System
+        [self.text, self.headings, self.subtitles].contains(&FontId::System)
     }
 
     /// Sets the theme's text and heading families to these choices.
@@ -111,10 +153,13 @@ mod tests {
     #[test]
     fn reads_fonts_ts_values_and_keeps_defaults_for_unknown_ones() {
         let f: Fonts = serde_json::from_str(r#"{"text":"ahmi-print","headings":"system"}"#).unwrap();
-        assert_eq!(f, Fonts { text: FontId::AhmiPrint, headings: FontId::System });
+        assert_eq!(f, Fonts { text: FontId::AhmiPrint, headings: FontId::System, ..Fonts::default() });
         let f: Fonts = serde_json::from_str(r#"{"text":"comic-sans"}"#).unwrap();
         assert_eq!(f, Fonts::default());
-        assert_eq!(serde_json::to_string(&Fonts::default()).unwrap(), r#"{"text":"remedy-sans","headings":"ahmi-pixel"}"#);
+        assert_eq!(serde_json::to_string(&Fonts::default()).unwrap(), r#"{"text":"remedy-sans","headings":"ahmi-pixel","subtitles":"ahmi-print","subtitleSize":"medium"}"#);
+        let f: Fonts = serde_json::from_str(r#"{"subtitles":"system","subtitleSize":"large"}"#).unwrap();
+        assert!(f.uses_system());
+        assert_eq!(f.subtitle_size.pixels(), 38.0);
     }
 
     #[test]

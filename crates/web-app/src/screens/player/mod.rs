@@ -1355,9 +1355,8 @@ impl Dock {
         }
     }
 
-    /// Near the end: ask for a next season found after the job started (player.ts
-    /// `refreshNext` runs on the ticker), and with autoplay on, ask Portal to resolve the
-    /// next now (`askEarly`), again every few seconds while near the end.
+    /// Near the end, pick up a late next season and ask Portal to resolve the next
+    /// episode early when autoplay is on (player.ts `askEarly`).
     fn near_end(&self, at: f64) {
         let Some(job) = self.0.st.borrow().job.clone() else { return };
         let duration = self.progress_duration();
@@ -1377,25 +1376,13 @@ impl Dock {
         }
     }
 
-    /// The ticker's look for a next season (player.ts `refreshNext`), once per job.
-    fn refresh_next(&self, token: u64) {
-        let Some(id) = self.0.st.borrow().job.clone() else { return };
+    /// Whether the next heartbeat should pick up a late next season.
+    fn should_refresh_next(&self, id: &str) -> bool {
         if self.0.next.with_untracked(Option::is_some).unwrap_or(true) || self.0.st.borrow().next_asked == id {
-            return;
+            return false;
         }
         let left = self.progress_duration() - self.position();
-        if !(left > 0.0 && left <= NEXT_LOOKUP) {
-            return;
-        }
-        self.0.st.borrow_mut().next_asked = id.clone();
-        self.run(api::job(&id), move |me, out| {
-            if me.generation() != token || me.0.st.borrow().job.as_deref() != Some(&id) {
-                return;
-            }
-            if let Some(n) = out.ok().and_then(|j| j.next).filter(|n| !n.file.is_empty()) {
-                me.set_next(Some(n));
-            }
-        });
+        left > 0.0 && left <= NEXT_LOOKUP
     }
 
     // ---- Progress ----
@@ -1502,7 +1489,6 @@ impl Dock {
                     return;
                 }
                 me.post_progress(false, false, None);
-                me.refresh_next(token);
                 me.heartbeat(token);
                 tick(me, token);
             });
@@ -1518,14 +1504,26 @@ impl Dock {
             let st = self.0.st.borrow();
             (st.job.clone(), st.attached)
         };
-        let Some(id) = id.filter(|_| attached && untrack(|| self.0.player.skipping().is_none())) else { return };
+        let Some(id) = id else { return };
+        let refresh_next = self.should_refresh_next(&id);
+        let check_failure = attached && untrack(|| self.0.player.skipping().is_none());
+        if !check_failure && !refresh_next {
+            return;
+        }
+        if refresh_next {
+            self.0.st.borrow_mut().next_asked = id.clone();
+        }
         let id2 = id.clone();
         self.run(api::job(&id), move |me, out| {
             if me.generation() != token || me.0.st.borrow().job.as_deref() != Some(&id2) {
                 return;
             }
-            if let Some(err) = out.ok().filter(|j| j.state == JobState::Failed).and_then(|j| j.error) {
+            let Ok(job) = out else { return };
+            if let Some(err) = job.error.filter(|_| check_failure && job.state == JobState::Failed) {
                 me.set_status(&err);
+            }
+            if let Some(next) = job.next.filter(|n| refresh_next && !n.file.is_empty()) {
+                me.set_next(Some(next));
             }
         });
     }

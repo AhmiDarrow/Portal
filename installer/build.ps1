@@ -107,7 +107,7 @@ if (-not $SkipBuild) {
   Invoke-Checked npm @('ci', '--no-audit', '--no-fund') $web
   Invoke-Checked npm @('run', 'build') $web
   # The RemedyUI dashboard, served at /next/ beside the page above.
-  Invoke-Checked pwsh @('-NoProfile', '-File', (Join-Path $Root 'tools\build-web-app.ps1'), '-WebGlWorker')
+  Invoke-Checked pwsh @('-NoProfile', '-File', (Join-Path $Root 'tools\build-web-app.ps1'), '-ReleaseDashboard')
 }
 
 Step 'Staging Portal'
@@ -125,7 +125,7 @@ Copy-Item $CastExe (Join-Path $Stage 'cast')
 foreach ($doc in 'LICENSE', 'README.md') { Copy-Item (Join-Path $Root $doc) $Stage }
 # Record the native dependencies built into the Portal programs.
 Invoke-Checked python @((Join-Path $Root 'tools\notices.py'), (Join-Path $Stage 'THIRD-PARTY-NOTICES.txt'), (Join-Path $Stage 'cast\THIRD-PARTY-NOTICES.txt'))
-foreach ($required in 'portal.exe', 'portal-launcher.exe', 'web\index.html', 'web-next\index.html', 'web-next\remedy-webgl-worker.js', 'web-next\remedy-webgl-worker-wasm.js', 'web-next\remedy-webgl-worker-wasm_bg.wasm', 'vendor\hls.min.js', 'cast\portal-cast-agent.exe', 'cast\THIRD-PARTY-NOTICES.txt', 'THIRD-PARTY-NOTICES.txt') {
+foreach ($required in 'portal.exe', 'portal-launcher.exe', 'web\index.html', 'web-next\index.html', 'web-next\app.js', 'web-next\app_bg.wasm', 'web-next\sw.js', 'web-next\portal-dashboard.release', 'vendor\hls.min.js', 'cast\portal-cast-agent.exe', 'cast\THIRD-PARTY-NOTICES.txt', 'THIRD-PARTY-NOTICES.txt') {
   if (-not (Test-Path (Join-Path $Stage $required))) { throw "Staged install is missing $required" }
 }
 

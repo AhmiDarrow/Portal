@@ -618,6 +618,13 @@ fn playback_waits_for_a_runway_before_it_starts() {
     };
     assert!(!runway_ready(&thin, Some(Duration::from_secs(1))));
     assert!(runway_ready(&thin, Some(START_GRACE)));
+    let fast = PlaylistDepth {
+        seconds: 6.0,
+        segments: 3,
+        ended: false,
+    };
+    assert!(runway_ready(&fast, Some(Duration::from_secs(2))));
+    assert!(!runway_ready(&fast, Some(Duration::from_secs(3))));
     let runway = PlaylistDepth {
         seconds: 12.0,
         segments: 6,

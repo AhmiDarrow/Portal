@@ -103,6 +103,7 @@ function paint(): void {
   parts.push(`<hr />`);
   parts.push(item("server", "Open settings"));
   parts.push(item("logs", "Open log folder"));
+  parts.push(item("about", "About Portal"));
   parts.push(`<hr />`);
   parts.push(item("autostart", "Start with Windows", tray && typeof app?.autostart === "boolean", app?.autostart === true));
   parts.push(item("quit", "Quit Portal", tray));
@@ -157,9 +158,9 @@ async function reloadWhenBack(): Promise<void> {
 
 async function run(act: string): Promise<void> {
   if (busy) return;
-  if (act === "home" || act === "server") {
+  if (act === "home" || act === "server" || act === "about") {
     close();
-    location.hash = act === "home" ? "#/" : "#/server";
+    location.hash = act === "home" ? "#/" : "#/" + act;
     return;
   }
   busy = true;

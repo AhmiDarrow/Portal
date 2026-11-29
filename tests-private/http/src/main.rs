@@ -341,7 +341,7 @@ fn a_settings_window_kodi_opened_names_its_add_on() {
 }
 
 #[tokio::test]
-async fn the_worker_package_switches_the_default_and_keeps_the_legacy_bundle() {
+async fn the_release_package_switches_the_default_and_keeps_the_legacy_bundle() {
     async fn url(app: Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -369,13 +369,19 @@ async fn the_worker_package_switches_the_default_and_keeps_the_legacy_bundle() {
     assert_eq!(request(&preview, "/next/").await.unwrap().text().await.unwrap(), "<p>next</p>");
 
     std::fs::write(next.join("remedy-webgl-worker.js"), "/* worker */").unwrap();
+    let old_release = url(serve_dashboards(Router::new(), &legacy, &next)).await;
+    assert!(request(&old_release, "/").await.unwrap().text().await.unwrap().contains("WebAssembly.validate"));
+    std::fs::remove_file(next.join("remedy-webgl-worker.js")).unwrap();
+    std::fs::write(next.join("portal-dashboard.release"), "Portal").unwrap();
     let api = Router::new().route("/vendor/hls.min.js", get(|| async { "hls fixture" }));
     let release = url(serve_dashboards(api, &legacy, &next)).await;
     let selector = request(&release, "/").await.unwrap();
     assert_eq!(selector.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
     let selector = selector.text().await.unwrap();
     assert!(selector.contains("WebAssembly.validate"));
-    assert!(selector.contains("/legacy/") && selector.contains("/next/"));
+    let dashboard = concat!("/dashboard/", env!("CARGO_PKG_VERSION"), "/");
+    assert!(selector.contains("/legacy/") && selector.contains(dashboard));
+    assert_eq!(request(&release, dashboard).await.unwrap().text().await.unwrap(), "<p>next</p>");
     assert_eq!(request(&release, "/legacy/").await.unwrap().text().await.unwrap(), "<p>legacy</p>");
     let old_moved = request(&release, "/legacy").await.unwrap();
     assert_eq!(old_moved.status(), StatusCode::PERMANENT_REDIRECT);

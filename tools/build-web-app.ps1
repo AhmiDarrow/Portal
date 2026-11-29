@@ -22,6 +22,9 @@ A debug build: quicker to make, larger and slower.
 Packages the dedicated WebGL compositor and compiles the browser build with Wasm SIMD.
 Requires a RemedyUI checkout with WebGL worker support.
 
+.PARAMETER ReleaseDashboard
+Compiles with Wasm SIMD and marks the package for Portal's default dashboard route.
+
 .PARAMETER PortableCodecs
 Directory containing the locally built portable decoder assets. The browser app
 uses the bundled decoder for HLS in a build made with this option.
@@ -37,6 +40,7 @@ param(
     [string]$Out = "",
     [switch]$Dev,
     [switch]$WebGlWorker,
+    [switch]$ReleaseDashboard,
     [string]$PortableCodecs = "",
     [string]$RemedyUI = "",
     [int]$Jobs = 2
@@ -68,7 +72,7 @@ Push-Location (Join-Path $repo "crates\web-app")
 try {
     $env:CARGO_INCREMENTAL = "0"
     $env:CARGO_BUILD_JOBS = "$Jobs"
-    if ($WebGlWorker -or $PortableCodecs) {
+    if ($WebGlWorker -or $ReleaseDashboard -or $PortableCodecs) {
         $env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS = "$previousWasmFlags -Ctarget-feature=+simd128".Trim()
     }
     # cargo-remedy itself builds into this repo's target folder, leaving the RemedyUI
@@ -83,4 +87,7 @@ try {
 }
 
 $page = if ($Out) { $Out } else { Join-Path $repo "target\remedy\web\portal-web" }
+if ($ReleaseDashboard) {
+    Set-Content -LiteralPath (Join-Path $page "portal-dashboard.release") -Value "Portal"
+}
 Write-Host "Portal's RemedyUI page: $page (served at /next/)"

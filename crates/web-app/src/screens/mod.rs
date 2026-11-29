@@ -37,6 +37,7 @@ pub fn page(ui: &Ui, ctx: &Ctx, p: &Page) -> El {
         Page::Source => source::view(ui, ctx),
         Page::AddonSettings(addon) => addon_settings::view(ui, ctx, addon),
         Page::Server => settings::view(ui, ctx),
+        Page::About => settings::about(ui, ctx),
         Page::Cast => cast_elsewhere(ui, ctx),
         Page::NotFound => not_found(ui, ctx),
     }
