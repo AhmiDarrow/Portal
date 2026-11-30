@@ -563,7 +563,7 @@ func (r *receiver) setSubtitles(ctx context.Context, app application, media medi
 		}
 		return send(ctx, row{"type": "EDIT_TRACKS_INFO", "activeTrackIds": []int{}})
 	}
-	if current, ok := activeTrack(media); ok && mediaPath(current.URL) == mediaPath(opt.subtitles) {
+	if current, ok := activeTrack(media); ok && current.URL == opt.subtitles {
 		return nil
 	}
 	for _, track := range media.Media.Tracks {

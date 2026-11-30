@@ -202,3 +202,32 @@ func TestServeCancelsRequestsWithoutBlockingPing(t *testing.T) {
 	_ = input.Close()
 	<-done
 }
+
+func TestSubtitlesReloadWhenOffsetChanges(t *testing.T) {
+	r, remote := fakeReceiver(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	const subtitle = "http://192.168.1.5/sub.vtt?offset=24.000"
+	media := mediaStatus{
+		State: "PAUSED",
+		Media: &mediaInfo{
+			URL:    "http://192.168.1.5/video.mp4",
+			Tracks: []track{{ID: 1, URL: "http://192.168.1.5/sub.vtt?offset=0.000"}},
+		},
+		ActiveTracks: []int{1},
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- r.setSubtitles(ctx, application{Transport: "session-1"}, media,
+			options{subtitles: subtitle, language: "en"}, nil)
+	}()
+	load := expectCastCommand(t, remote, mediaNS, "LOAD")
+	loadedTrack := load["media"].(map[string]any)["tracks"].([]any)[0].(map[string]any)
+	if loadedTrack["trackContentId"] != subtitle || load["autoplay"] != false {
+		t.Fatalf("LOAD did not preserve pause with shifted subtitles: %v", load)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
