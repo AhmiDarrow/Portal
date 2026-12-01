@@ -228,7 +228,59 @@ fn serve_dashboards(mut app: Router, legacy: &std::path::Path, next: &std::path:
                 async { axum::response::Html(launch) }
             }));
     }
-    app
+    // An earlier version's dashboard address, kept by an open tab, a bookmark or
+    // an installed app. Its service worker answers that address from its own
+    // cache, so a reload after an update brought the old dashboard back. Its
+    // worker is replaced by one that clears it and sends the page to `/`, and
+    // anything else there is sent to `/`, which opens this version.
+    app.route("/dashboard/{version}", get(earlier_dashboard))
+        .route("/dashboard/{version}/", get(earlier_dashboard))
+        .route("/dashboard/{version}/{*rest}", get(earlier_dashboard_file))
+}
+
+/// What an earlier version's dashboard worker becomes: it deletes the
+/// dashboard caches, unregisters itself and reloads its pages from `/`.
+const RETIRED_WORKER: &str = r#"// Portal was updated: this dashboard version is gone.
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter((k) => k.startsWith('remedy-')).map((k) => caches.delete(k)));
+    await self.clients.claim();
+    await self.registration.unregister();
+    const pages = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    await Promise.all(pages.map((page) => page.navigate('/').catch(() => {})));
+  })());
+});
+self.addEventListener('fetch', (event) => {
+  if (event.request.mode === 'navigate') event.respondWith(Response.redirect('/', 302));
+});
+"#;
+
+fn to_current_dashboard() -> Response {
+    let mut response = axum::response::Redirect::to("/").into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn earlier_dashboard() -> Response {
+    to_current_dashboard()
+}
+
+async fn earlier_dashboard_file(UrlPath((_version, rest)): UrlPath<(String, String)>) -> Response {
+    if rest == "sw.js" {
+        return (
+            [
+                (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            RETIRED_WORKER,
+        )
+            .into_response();
+    }
+    to_current_dashboard()
 }
 
 /// Text is worth compressing; video, pictures and event streams are not,

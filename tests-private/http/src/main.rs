@@ -382,6 +382,22 @@ async fn the_release_package_switches_the_default_and_keeps_the_legacy_bundle() 
     let dashboard = concat!("/dashboard/", env!("CARGO_PKG_VERSION"), "/");
     assert!(selector.contains("/legacy/") && selector.contains(dashboard));
     assert_eq!(request(&release, dashboard).await.unwrap().text().await.unwrap(), "<p>next</p>");
+    let current_wasm = concat!("/dashboard/", env!("CARGO_PKG_VERSION"), "/app_bg.wasm");
+    assert_eq!(request(&release, current_wasm).await.unwrap().status(), StatusCode::OK);
+    // An earlier version's address, kept by a tab open across the update: its page and
+    // files go to `/`, and its cache-first worker is replaced by one that retires itself.
+    for earlier in ["/dashboard/1.0.10", "/dashboard/1.0.10/", "/dashboard/1.0.10/app_bg.wasm"] {
+        let sent = request(&release, earlier).await.unwrap();
+        assert!(sent.status().is_redirection(), "{earlier}: {}", sent.status());
+        assert_eq!(sent.headers()[header::LOCATION], "/", "{earlier}");
+        assert_eq!(sent.headers()[header::CACHE_CONTROL], "no-store", "{earlier}");
+    }
+    let retired = request(&release, "/dashboard/1.0.10/sw.js").await.unwrap();
+    assert_eq!(retired.status(), StatusCode::OK);
+    assert!(retired.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/javascript"));
+    assert_eq!(retired.headers()[header::CACHE_CONTROL], "no-store");
+    let retired = retired.text().await.unwrap();
+    assert!(retired.contains("skipWaiting") && retired.contains("unregister") && retired.contains("navigate('/')"));
     assert_eq!(request(&release, "/legacy/").await.unwrap().text().await.unwrap(), "<p>legacy</p>");
     let old_moved = request(&release, "/legacy").await.unwrap();
     assert_eq!(old_moved.status(), StatusCode::PERMANENT_REDIRECT);

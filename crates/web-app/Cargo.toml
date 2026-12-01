@@ -28,3 +28,9 @@ remedy-ui = { path = "../../../RemedyUI/crates/remedy-ui", features = ["web", "n
 # Portal's faces: Remedy Sans (text), Ahmi Pixel (headings) and AhmiPrint, beside the
 # engine's Remedy Sans UI. Turning the features on here adds them to every window.
 remedy-ui-fonts = { path = "../../../RemedyUI/crates/remedy-ui-fonts", features = ["remedy-sans", "ahmi-pixel", "ahmi-print"] }
+
+# Same-tab navigation to `/` after an update (remedy-ui only offers reload), and
+# `repaint`'s watch on the window (the canvas losing its picture).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2.130"
+web-sys = { version = "0.3.107", features = ["Window", "Location", "Document", "Event", "EventTarget"] }

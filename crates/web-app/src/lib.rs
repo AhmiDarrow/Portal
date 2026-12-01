@@ -13,6 +13,7 @@ pub mod api;
 pub mod fonts;
 pub mod pages;
 pub mod prefs;
+pub mod repaint;
 pub mod screens;
 pub mod shell;
 pub mod stored;
@@ -91,6 +92,7 @@ pub fn start() {
     // Browser GPU compositing can leave decoded video black. Use the software
     // compositor for the whole window, including when the player first opens.
     let config = config.cpu_only();
+    repaint::watch();
     if let Err(e) = remedy_ui::run(config, shell::app) {
         eprintln!("Portal could not start: {e}");
     }

@@ -509,12 +509,26 @@ fn status_chip(ui: &Ui, state: Signal<Chip>) -> El {
 /// The chip's (variant, text, title); `…` until the first answer.
 type Chip = (&'static str, String, String);
 
+thread_local! {
+    /// The last chip poll found Portal not answering (it may be restarting or updating).
+    static PORTAL_AWAY: Cell<bool> = const { Cell::new(false) };
+}
+
 fn refresh_chip(ctx: &Ctx, busy: Rc<Cell<bool>>, state: Signal<Chip>) {
     if busy.replace(true) {
         return;
     }
+    let c = ctx.clone();
     ctx.api.run(api::status(), &Cancel::new(), move |out| {
         busy.set(false);
+        let back = out.is_ok() && PORTAL_AWAY.with(|away| away.replace(false));
+        if out.is_err() {
+            PORTAL_AWAY.with(|away| away.set(true));
+        }
+        if back {
+            // Back after a restart: maybe a new version, whose dashboard this page is not.
+            refresh_update(&c, Rc::new(Cell::new(None)));
+        }
         let next = match out {
             Ok(s) => {
                 let word = match s.state {
@@ -637,12 +651,31 @@ fn refresh_update(ctx: &Ctx, fetched: Rc<Cell<Option<f64>>>) {
         let Ok(info) = out else { return };
         let ui = c.activity_ui();
         fetched.set(Some(now_secs(&ui)));
+        // Another version answers (an update this page did not follow, such as one the
+        // tray installed): open that version's dashboard rather than run this one against it.
+        if !info.current.is_empty() && info.current != env!("CARGO_PKG_VERSION") {
+            open_running_version(&c.app);
+            return;
+        }
         let busy = matches!(info.state, UpdateState::Downloading | UpdateState::Installing);
         if busy {
             follow_update(&c, info.current.clone());
         }
         c.update.set(Some(info));
     });
+}
+
+/// Opens the dashboard of the version that now answers. This page lives at its own
+/// version's address (`/dashboard/<version>/`), where its service worker would answer a
+/// reload from its cache with this same, older dashboard; `/` opens the new one.
+pub fn open_running_version(app: &remedy_ui::App) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(window) = web_sys::window() {
+        if window.location().replace("/").is_ok() {
+            return;
+        }
+    }
+    app.reload();
 }
 
 /// Follows a download or install Settings started, reloading once the new version answers.
@@ -668,7 +701,7 @@ fn watch_update(ctx: &Ctx, from: String, started: f64) {
                 return;
             };
             if info.current != from {
-                c2.app.reload();
+                open_running_version(&c2.app);
                 return;
             }
             let busy = matches!(info.state, UpdateState::Downloading | UpdateState::Installing);
