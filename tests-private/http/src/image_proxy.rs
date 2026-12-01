@@ -82,7 +82,9 @@ async fn answers_are_cached_and_keep_the_sites_cache_control() {
     let url = format!("{base}/a.png");
     let first = p.get(&url).await.unwrap();
     assert_eq!(first.cache_control.as_deref(), Some("public, max-age=600"));
-    assert_eq!(p.get(&url).await.unwrap(), first);
+    let hit = p.get(&url).await.unwrap();
+    assert_eq!(hit, first);
+    assert_eq!(hit.bytes.as_ptr(), first.bytes.as_ptr());
     assert_eq!(hits.load(Ordering::SeqCst), 1, "the second ask came from the cache");
     // One entry: another picture pushes the first out.
     p.get(&format!("{base}/plain.png")).await.unwrap();
@@ -92,7 +94,7 @@ async fn answers_are_cached_and_keep_the_sites_cache_control() {
     let response = picture_response(first);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "public, max-age=600");
     assert_eq!(response.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
-    let plain = picture_response(Picture { bytes: vec![], content_type: "image/png".into(), cache_control: None });
+    let plain = picture_response(Picture { bytes: Bytes::new(), content_type: "image/png".into(), cache_control: None, received: Instant::now(), upstream_age: 0 });
     assert_eq!(plain.headers()[header::CACHE_CONTROL], DEFAULT_CACHE);
 }
 
@@ -127,4 +129,24 @@ fn public_image_routes_keep_local_ipv6_and_translations_out() {
     for address in ["2606:4700::1111", "64:ff9b::8.8.8.8"] {
         assert!(portal_engine::public_ip(address.parse().unwrap()), "{address}");
     }
+}
+
+#[test]
+fn stale_and_restricted_artwork_is_fetched_again() {
+    let p = proxy(Limits::default());
+    let mut art = Picture {
+        bytes: Bytes::new(), content_type: "image/png".into(), cache_control: None,
+        received: Instant::now(), upstream_age: 5,
+    };
+    for policy in ["max-age=5", "public, NO-CACHE", "private", "max-age=600, no-store", "s-maxage=0"] {
+        art.cache_control = Some(policy.into());
+        p.store("poster", &art);
+        assert!(p.cached("poster").is_none(), "{policy}");
+    }
+    art.cache_control = Some("public, max-age=10".into());
+    p.store("poster", &art);
+    assert!(p.cached("poster").is_some());
+    p.cache.lock().unwrap().back_mut().unwrap().1.received -= Duration::from_secs(6);
+    assert!(p.cached("poster").is_none());
+    assert!(picture_response(art).headers()[header::AGE].to_str().unwrap().parse::<u64>().unwrap() >= 5);
 }

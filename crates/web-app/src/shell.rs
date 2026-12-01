@@ -58,7 +58,9 @@ pub fn app(app: &App) {
             me: Signal::new(None),
             activity: Activity::new(ui),
             width: Signal::new(ui.window_size().width),
+            narrow: Signal::new(is_narrow(ui.window_size().width)),
             update: Signal::new(None),
+            watching_update: Rc::default(),
             window: window.clone(),
             height: Signal::new(ui.window_size().height),
             head_h: Signal::new(0.0),
@@ -71,11 +73,10 @@ pub fn app(app: &App) {
             crate::fonts::load_system(&a);
         }
         ask_pairing(&ctx, 0);
-        let (width, height) = (ctx.width, ctx.height);
+        let (width, height, narrow) = (ctx.width, ctx.height, ctx.narrow);
         let root = ui.root().child(page(ui, &ctx)).on_resize(move |s| {
-            if width.get_untracked().ok() != Some(s.width) {
-                width.set(s.width);
-            }
+            width.set_if_changed(s.width);
+            narrow.set_if_changed(is_narrow(s.width));
             height.set_if_changed(s.height);
         });
         let (app, t, f) = (a.clone(), ctx.theme, ctx.fonts);
@@ -144,8 +145,8 @@ fn routed(ui: &Ui, ctx: &Ctx) -> El {
         screens::page(&u, &c, &Page::from_route(route))
     });
     let narrow = {
-        let wd = ctx.width;
-        move || is_narrow(wd.get())
+        let narrow = ctx.narrow;
+        move || narrow.get()
     };
     let n2 = narrow.clone();
     let main = ui
@@ -261,9 +262,9 @@ fn header(ui: &Ui, ctx: &Ctx, chip: Signal<Chip>) -> El {
         .child(tools)
         .child(narrow_nav.clone())
         .child(panel);
-    let (t2, wd) = (top.clone(), ctx.width);
+    let (t2, wd) = (top.clone(), ctx.narrow);
     let top = top.bind(move || {
-        let narrow = is_narrow(wd.get());
+        let narrow = wd.get();
         let (gap, pad) = if narrow {
             ((12.8, 8.0), Insets { top: 11.2, bottom: 11.2, start: 11.2, end: 11.2 })
         } else {
@@ -273,7 +274,7 @@ fn header(ui: &Ui, ctx: &Ctx, chip: Signal<Chip>) -> El {
         let _ = wide_nav.clone().hidden(narrow);
         let _ = narrow_nav.clone().hidden(!narrow);
     });
-    let (head_h, dock, wd) = (ctx.head_h, ctx.dock, ctx.width);
+    let (head_h, dock, wd) = (ctx.head_h, ctx.dock, ctx.narrow);
     let hdr = ui
         .el("p_header")
         .column()
@@ -287,7 +288,7 @@ fn header(ui: &Ui, ctx: &Ctx, chip: Signal<Chip>) -> El {
     let h2 = hdr.clone();
     hdr.bind(move || {
         let v = dock.get();
-        let still = v.open && !v.theater && !v.mini && is_narrow(wd.get());
+        let still = v.open && !v.theater && !v.mini && wd.get();
         let _ = h2.clone().sticky(if still { StickyInsets::default() } else { StickyInsets::top(0.0) });
     })
 }
@@ -573,7 +574,7 @@ fn start_polls(ui: &Ui, ctx: &Ctx, chip: Signal<Chip>) {
     let busy: Rc<Cell<bool>> = Rc::default();
     refresh_chip(ctx, busy.clone(), chip);
     let fetched = Rc::new(Cell::new(None::<f64>));
-    refresh_update(ctx, fetched.clone(), Rc::default());
+    refresh_update(ctx, fetched.clone());
     fn chip_loop(ui: Ui, ctx: Ctx, busy: Rc<Cell<bool>>, chip: Signal<Chip>) {
         let u = ui.clone();
         ui.after(CHIP_POLL, move || {
@@ -588,16 +589,19 @@ fn start_polls(ui: &Ui, ctx: &Ctx, chip: Signal<Chip>) {
         });
     }
     chip_loop(ui.clone(), ctx.clone(), busy.clone(), chip);
-    fn update_loop(ui: Ui, ctx: Ctx, fetched: Rc<Cell<Option<f64>>>) {
+    fn update_loop(ui: Ui, ctx: Ctx, fetched: Rc<Cell<Option<f64>>>, chip: Signal<Chip>) {
         let u = ui.clone();
         ui.after(UPDATE_POLL, move || {
-            if !u.is_occluded() {
-                refresh_update(&ctx, fetched.clone(), Rc::default());
+            if chip.get_untracked().is_err() {
+                return;
             }
-            update_loop(u, ctx, fetched);
+            if !u.is_occluded() {
+                refresh_update(&ctx, fetched.clone());
+            }
+            update_loop(u, ctx, fetched, chip);
         });
     }
-    update_loop(ui.clone(), ctx.clone(), fetched.clone());
+    update_loop(ui.clone(), ctx.clone(), fetched.clone(), chip);
     let (c, u) = (ctx.clone(), ui.clone());
     // `visibilitychange` to visible: only after the page was hidden, not when it first shows.
     let hidden = Rc::new(Cell::new(false));
@@ -612,7 +616,7 @@ fn start_polls(ui: &Ui, ctx: &Ctx, chip: Signal<Chip>) {
         refresh_chip(&c, busy.clone(), chip);
         let stale = fetched.get().is_none_or(|t| now_secs(&u) - t > UPDATE_POLL.as_secs_f64());
         if stale {
-            refresh_update(&c, fetched.clone(), Rc::default());
+            refresh_update(&c, fetched.clone());
         }
     });
 }
@@ -623,7 +627,7 @@ fn now_secs(ui: &Ui) -> f64 {
 
 /// main.ts `refreshUpdate`/`noteUpdate`: only on the PC; a download or install is followed
 /// every 1.5 s (15 minutes at most), and the page reloads once the new version answers.
-fn refresh_update(ctx: &Ctx, fetched: Rc<Cell<Option<f64>>>, watching: Rc<Cell<bool>>) {
+fn refresh_update(ctx: &Ctx, fetched: Rc<Cell<Option<f64>>>) {
     if ctx.me.get_untracked().ok().flatten().is_some_and(|m| !m.this_pc) {
         return;
     }
@@ -634,8 +638,8 @@ fn refresh_update(ctx: &Ctx, fetched: Rc<Cell<Option<f64>>>, watching: Rc<Cell<b
         let ui = c.activity_ui();
         fetched.set(Some(now_secs(&ui)));
         let busy = matches!(info.state, UpdateState::Downloading | UpdateState::Installing);
-        if busy && !watching.replace(true) {
-            watch_update(&c, info.current.clone(), now_secs(&ui));
+        if busy {
+            follow_update(&c, info.current.clone());
         }
         c.update.set(Some(info));
     });
@@ -643,14 +647,17 @@ fn refresh_update(ctx: &Ctx, fetched: Rc<Cell<Option<f64>>>, watching: Rc<Cell<b
 
 /// Follows a download or install Settings started, reloading once the new version answers.
 pub fn follow_update(ctx: &Ctx, from: String) {
-    watch_update(ctx, from, now_secs(&ctx.activity_ui()));
+    if !ctx.watching_update.replace(true) {
+        watch_update(ctx, from, now_secs(&ctx.activity_ui()));
+    }
 }
 
 fn watch_update(ctx: &Ctx, from: String, started: f64) {
     let (c, ui) = (ctx.clone(), ctx.activity_ui());
     let u = ui.clone();
     ui.after(UPDATE_WATCH, move || {
-        if now_secs(&u) - started > UPDATE_WATCH_LIMIT.as_secs_f64() {
+        if now_secs(&u) - started > UPDATE_WATCH_LIMIT.as_secs_f64() || c.api.pair_needed().get_untracked().unwrap_or(true) {
+            c.watching_update.set(false);
             return;
         }
         let c2 = c.clone();
@@ -668,6 +675,8 @@ fn watch_update(ctx: &Ctx, from: String, started: f64) {
             c2.update.set(Some(info));
             if busy {
                 watch_update(&c2, from, started);
+            } else {
+                c2.watching_update.set(false);
             }
         });
     });

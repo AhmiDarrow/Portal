@@ -2168,11 +2168,9 @@ async fn dismiss_blank_yesno(client: &KodiClient) -> bool {
     if !yesno_is_blank(client).await {
         return false;
     }
-    let shown = crate::process::reveal_player_window();
     // Labels for a real resume question land a moment after the window opens.
     tokio::time::sleep(Duration::from_millis(600)).await;
     if !yesno_is_blank(client).await {
-        drop(shown);
         return false;
     }
     let _ = rpc(client, "Input.Back", json!({}), Duration::from_secs(8)).await;
@@ -2187,7 +2185,6 @@ async fn dismiss_blank_yesno(client: &KodiClient) -> bool {
         .await;
         let _ = wait_yesno_closed(client).await;
     }
-    drop(shown);
     true
 }
 
@@ -2323,11 +2320,6 @@ async fn dismiss_progress(client: &KodiClient) {
     } else {
         None
     };
-    let shown = if addon {
-        crate::process::reveal_player_window()
-    } else {
-        None
-    };
     if addon {
         tokio::time::sleep(Duration::from_millis(300)).await;
         if current_window(client).await != Some(id) {
@@ -2352,7 +2344,6 @@ async fn dismiss_progress(client: &KodiClient) {
         )
         .await;
     }
-    drop(shown);
 }
 
 async fn rpc(
@@ -2473,7 +2464,6 @@ async fn dismiss_leftover_modals(client: &KodiClient) {
         if !modal_blocks_open(visible, active) {
             return;
         }
-        let shown = crate::process::reveal_player_window();
         let _ = rpc(client, "Input.Back", json!({}), Duration::from_secs(8)).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         let mut settled = false;
@@ -2499,7 +2489,6 @@ async fn dismiss_leftover_modals(client: &KodiClient) {
                 break;
             }
         }
-        drop(shown);
         if settled {
             return;
         }

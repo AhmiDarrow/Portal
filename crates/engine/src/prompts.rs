@@ -241,16 +241,6 @@ impl Prompts {
     }
 
     pub async fn answer(&self, answer: &PromptAnswer) -> Result<(), EngineError> {
-        self.answer_with(answer, &|| {}).await
-    }
-
-    /// `prepare` runs immediately before each progress Back. The hidden Kodi
-    /// window does not take that action until it is on screen.
-    pub async fn answer_with(
-        &self,
-        answer: &PromptAnswer,
-        prepare: &(dyn Fn() + Sync),
-    ) -> Result<(), EngineError> {
         if !self.client.connected().await {
             return Err(EngineError::Unavailable("Kodi is not running."));
         }
@@ -258,7 +248,7 @@ impl Prompts {
         if !self.showing_current(base, number) {
             return Err(EngineError::BadRequest("That prompt is gone.".into()));
         }
-        let result = self.answer_window(base, answer, prepare).await;
+        let result = self.answer_window(base, answer).await;
         if result.is_ok() {
             self.note_answered(base);
         }
@@ -270,10 +260,9 @@ impl Prompts {
         &self,
         base: &str,
         answer: &PromptAnswer,
-        prepare: &(dyn Fn() + Sync),
     ) -> Result<(), EngineError> {
         if let Some(file) = base.strip_prefix(SKIN_PREFIX) {
-            let result = self.answer_skin(file, answer, prepare).await;
+            let result = self.answer_skin(file, answer).await;
             // A Cancel that did not close the window (a resolve skin would
             // have taken the key) must not make the play give up.
             if result.is_ok() && answer.action == PromptAction::Cancel {
@@ -300,7 +289,7 @@ impl Prompts {
             (10126, PromptAction::Cancel) => self.back_out_of(id).await,
             (10103 | 10109, PromptAction::Cancel) => self.cancel_keyboard(id).await,
             (10101 | 10138, PromptAction::Cancel) => {
-                self.cancel_progress_visible(id, prepare).await
+                self.cancel_progress_visible(id).await
             }
             (10100, PromptAction::Yes) => self.answer_yes().await,
             (10100, PromptAction::No) => self.answer_no().await,
@@ -406,16 +395,13 @@ impl Prompts {
 
     async fn dismiss_blank_builtin(&self, id: i64) -> Result<Option<Prompt>, EngineError> {
         let _gate = DIALOG_ACTIONS.lock().await;
-        let shown = crate::process::reveal_player_window();
         // Resume questions often paint labels a beat after the window opens.
         tokio::time::sleep(Duration::from_millis(600)).await;
         if self.window_id().await? != Some(id) {
-            drop(shown);
             return Ok(None);
         }
         let again = self.read_window(id).await?;
         if !prompt_copy_is_blank(&again) {
-            drop(shown);
             return Ok(Some(again));
         }
         if matches!(again.kind, PromptKind::Ok) {
@@ -429,7 +415,6 @@ impl Prompts {
                 .await;
             let _ = self.wait_window_left(id, 12).await?;
         }
-        drop(shown);
         Ok(None)
     }
 
@@ -722,28 +707,23 @@ impl Prompts {
         }
         // Select/Back are ignored while Kodi is hidden, and the close
         // animation only runs while the window is on screen.
-        let shown = crate::process::reveal_player_window();
         tokio::time::sleep(Duration::from_millis(400)).await;
         if !self.focused(&key).await? {
-            drop(shown);
             return Ok(());
         }
         // Labels for a real message can land after the window opens.
         if let Ok(Some(_)) = self.read_skin_content(dialog).await {
-            drop(shown);
             return Ok(());
         }
         // So can the rows of a list.
         if let Some(list) = &dialog.list {
             if matches!(self.read_skin_list(&dialog.file, list).await, Ok(rows) if !rows.is_empty())
             {
-                drop(shown);
                 return Ok(());
             }
         }
         // An empty list can still have buttons to press.
         if matches!(self.visible_buttons(dialog).await, Ok(buttons) if !buttons.is_empty()) {
-            drop(shown);
             return Ok(());
         }
         // A resolve window treats Select and Back as cancel. Pressing either
@@ -752,7 +732,6 @@ impl Prompts {
             .call("XBMC.GetInfoBooleans", resolve_keys())
             .await?;
         if resolve_skin_open(&resolving) {
-            drop(shown);
             return Ok(());
         }
         if matches!(dialog.kind, PromptKind::Ok) && !dialog.custom {
@@ -764,7 +743,6 @@ impl Prompts {
             let _ = self.call("Input.Back", json!({})).await;
             let _ = self.wait_skin_left(&key, 12).await?;
         }
-        drop(shown);
         Ok(())
     }
 
@@ -780,7 +758,6 @@ impl Prompts {
         &self,
         file: &str,
         answer: &PromptAnswer,
-        prepare: &(dyn Fn() + Sync),
     ) -> Result<(), EngineError> {
         let key = format!("Window.IsActive({file})");
         let active = self.focused(&key).await?;
@@ -810,13 +787,11 @@ impl Prompts {
         // A failed resolve closes an add-on window it leaves open. Its Back
         // and this answer's keys must not interleave.
         let _gate = DIALOG_ACTIONS.lock().await;
-        let shown = crate::process::reveal_player_window();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        // The resolve window can open during the reveal. The check above is
+        // The resolve window can open while focus settles. The check above is
         // then already stale, and the key would still cancel the play.
         if !self.focused(&key).await? || (!picking && self.resolve_would_take_the_key(file).await?)
         {
-            drop(shown);
             return Err(EngineError::BadRequest("That prompt is gone.".into()));
         }
         // Whatever the answer, the rows read so far belong to this window.
@@ -829,7 +804,6 @@ impl Prompts {
             PromptAction::Ok => custom,
             PromptAction::Yes | PromptAction::Submit => false,
         };
-        prepare();
         let result = match (&list, answer.action) {
             (Some(list), PromptAction::Submit) => {
                 let count_key = format!("Container({}).NumItems", list.id);
@@ -865,7 +839,6 @@ impl Prompts {
                 Ok(())
             }
         };
-        drop(shown);
         result
     }
 
@@ -1205,33 +1178,27 @@ impl Prompts {
     /// close animation does not finish until the window is on screen.
     /// Success is the window leaving. A key that the dialog ignores is not an answer.
     async fn answer_ok(&self, id: i64) -> Result<(), EngineError> {
-        let shown = crate::process::reveal_player_window();
         tokio::time::sleep(Duration::from_millis(300)).await;
         if self.window_id().await? == Some(id) {
             self.call("Input.Select", json!({})).await?;
             if !self.wait_window_left(id, 12).await? {
                 self.call("Input.Back", json!({})).await?;
                 if !self.wait_window_left(id, 12).await? {
-                    drop(shown);
                     return Err(answer_missed());
                 }
             }
         }
-        drop(shown);
         Ok(())
     }
 
     async fn answer_select(&self, answer: &PromptAnswer) -> Result<(), EngineError> {
-        let shown = crate::process::reveal_player_window();
         tokio::time::sleep(Duration::from_millis(300)).await;
         if self.window_id().await? == Some(12000) {
             self.submit_select(answer).await?;
             if !self.wait_window_left(12000, 12).await? {
-                drop(shown);
                 return Err(answer_missed());
             }
         }
-        drop(shown);
         Ok(())
     }
 
@@ -1326,13 +1293,10 @@ impl Prompts {
     async fn cancel_progress_visible(
         &self,
         id: i64,
-        prepare: &(dyn Fn() + Sync),
     ) -> Result<(), EngineError> {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            prepare();
             tokio::time::sleep(Duration::from_millis(120)).await;
-            prepare();
             self.cancel_progress(id).await?;
             tokio::time::sleep(Duration::from_millis(200)).await;
             if self.window_id().await? != Some(id) {
@@ -1370,21 +1334,10 @@ impl Prompts {
     /// up is not an answer.
     async fn answer_yes(&self) -> Result<(), EngineError> {
         let _gate = DIALOG_ACTIONS.lock().await;
-        let shown = crate::process::reveal_player_for_answer();
         tokio::time::sleep(Duration::from_millis(200)).await;
         let closed = self.confirm_left(11).await?;
         if closed {
             self.finish_close_visible().await;
-        }
-        let follow = closed && self.modal_active().await;
-        // A Kodi that was on screen before (the viewer's own, or shown on
-        // purpose) stays on screen.
-        let was_hidden = shown.as_ref().is_some_and(|window| window.was_hidden());
-        drop(shown);
-        if closed && !follow && was_hidden {
-            crate::process::hide_player();
-        }
-        if closed {
             Ok(())
         } else {
             Err(answer_missed())
@@ -1396,7 +1349,6 @@ impl Prompts {
     /// there was not answered.
     async fn answer_no(&self) -> Result<(), EngineError> {
         let _gate = DIALOG_ACTIONS.lock().await;
-        let shown = crate::process::reveal_player_for_answer();
         tokio::time::sleep(Duration::from_millis(200)).await;
         let mut closed = self.yesno_left().await?;
         if !closed {
@@ -1412,9 +1364,6 @@ impl Prompts {
         }
         if closed {
             self.finish_close_visible().await;
-        }
-        drop(shown);
-        if closed {
             Ok(())
         } else {
             Err(answer_missed())
@@ -1529,7 +1478,6 @@ impl Prompts {
     /// gave up closes the same way.
     async fn back_out_of(&self, id: i64) -> Result<(), EngineError> {
         let _gate = DIALOG_ACTIONS.lock().await;
-        let shown = crate::process::reveal_player_window();
         tokio::time::sleep(Duration::from_millis(300)).await;
         if self.window_id().await? == Some(id) {
             self.call("Input.Back", json!({})).await?;
@@ -1537,12 +1485,10 @@ impl Prompts {
                 self.call("Input.ExecuteAction", json!({"action": "previousmenu"}))
                     .await?;
                 if !self.wait_window_left(id, 12).await? {
-                    drop(shown);
                     return Err(answer_missed());
                 }
             }
         }
-        drop(shown);
         Ok(())
     }
 
@@ -1629,28 +1575,6 @@ impl Prompts {
             Ok(Some(id)) if is_dialog_window(id) => self.closing(id).await.unwrap_or(false),
             _ => false,
         }
-    }
-
-    /// Shows Kodi without activating it until a stuck dialog close ends,
-    /// then hides it again. True when the dialog finished closing.
-    pub async fn finish_modal_close(&self) -> bool {
-        let _gate = DIALOG_ACTIONS.lock().await;
-        if !self.modal_close_stuck().await {
-            return true;
-        }
-        let Some(shown) = crate::process::reveal_player_window() else {
-            return false;
-        };
-        let mut closed = false;
-        for _ in 0..12 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            if !self.modal_close_stuck().await {
-                closed = true;
-                break;
-            }
-        }
-        drop(shown);
-        closed
     }
 
     async fn labels(

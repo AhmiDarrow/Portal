@@ -154,7 +154,10 @@ fn owned_pid_roundtrips_without_a_password_field() {
     // A running process is recognised again by its id and start time.
     let me = std::process::id();
     save_owned(&path, Some(me)).unwrap();
-    assert_eq!(load_owned(&path), Some(me));
+    assert_eq!(owned_engine(&path), Some((me, true)));
+    let legacy = serde_json::json!({"owned_pid": me, "started": process_started(me)});
+    fs::write(&path, legacy.to_string()).unwrap();
+    assert_eq!(owned_engine(&path), Some((me, false)));
     // An id with no matching process (or one reused later) is not ours.
     fs::write(&path, r#"{"owned_pid":42,"started":1}"#).unwrap();
     assert_eq!(load_owned(&path), None);
@@ -204,6 +207,24 @@ fn guisettings_reads_port_and_user_and_never_the_default_password() {
     let auth = image_failure(401);
     assert!(!auth.to_string().contains("SECRETTOKEN"));
     assert_eq!(auth.to_string(), "Kodi setup failed.");
+}
+
+#[tokio::test]
+async fn oversized_kodi_art_is_rejected_before_waiting_for_the_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (_hold, wait) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut socket, _) = server.accept().await.unwrap();
+        socket.read(&mut [0; 4096]).await.unwrap();
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20971521\r\n\r\n").await.unwrap();
+        let _ = wait.await;
+    });
+    let creds = WebCreds { port, username: String::new(), password: String::new() };
+    let client = reqwest::Client::new();
+    let result = timeout(Duration::from_secs(2), fetch_image(&client, &creds, "poster")).await;
+    assert!(matches!(result, Ok(Err(_))));
 }
 
 #[tokio::test]
@@ -276,28 +297,6 @@ fn a_real_password_element_is_not_copied_into_errors() {
         Err(err) => err,
     };
     assert!(!broken.to_string().contains("SECRETTOKEN"));
-}
-
-#[test]
-fn overlapping_reveals_restore_where_kodi_was_before_the_first() {
-    let place = |left: i32| PlacedWindow {
-        hwnd: 7,
-        left,
-        top: left,
-        width: 960,
-        height: 540,
-    };
-    let hidden = place(-32000);
-    let shown = place(80);
-    // Outer reveal of a hidden Kodi, then an inner one that sees it shown.
-    assert!(begin_reveal(std::slice::from_ref(&hidden), false));
-    assert!(!begin_reveal(std::slice::from_ref(&shown), true));
-    // The outer ends first; the inner, ending last, restores the outer's places.
-    assert_eq!(end_reveal(), None);
-    assert_eq!(end_reveal(), Some(vec![hidden]));
-    // A Kodi that was already on screen is left where it is.
-    assert!(begin_reveal(std::slice::from_ref(&shown), true));
-    assert_eq!(end_reveal(), None);
 }
 
 #[test]
@@ -433,6 +432,49 @@ fn loose_numeric_hosts_and_inner_ranges_are_not_web_art() {
     assert_eq!(web_art_host("special://home/addons/x/icon.png"), None);
 }
 
+/// Exercise the production launcher without touching a running Kodi or its profile.
+#[cfg(windows)]
+#[test]
+fn engine_windows_render_only_on_the_private_desktop() {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, EnumDesktopWindows, OpenDesktopW, DESKTOP_READOBJECTS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindowVisible};
+
+    unsafe extern "system" fn visible_child(hwnd: HWND, pid: LPARAM) -> BOOL {
+        let (target, found) = &mut *(pid as *mut (u32, bool));
+        let mut owner = 0;
+        GetWindowThreadProcessId(hwnd, &mut owner);
+        *found |= owner == *target && IsWindowVisible(hwnd) != 0;
+        i32::from(!*found)
+    }
+
+    let exe = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/charmap.exe");
+    let pid = spawn_hidden(&exe, 0).expect("launch GUI on the engine desktop");
+    let name: Vec<u16> = "PortalKodiEngine".encode_utf16().chain(Some(0)).collect();
+    let desktop = unsafe { OpenDesktopW(name.as_ptr(), 0, 0, DESKTOP_READOBJECTS) };
+    let mut private_window = false;
+    let mut interactive_window = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !desktop.is_null() && std::time::Instant::now() < deadline {
+        interactive_window |= window_visible(pid);
+        let mut probe = (pid, false);
+        unsafe { EnumDesktopWindows(desktop, Some(visible_child), &mut probe as *mut _ as LPARAM) };
+        if probe.1 {
+            private_window = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    stop_pid(pid);
+    if !desktop.is_null() {
+        unsafe { CloseDesktop(desktop) };
+    }
+    assert!(private_window, "GUI did not render on the engine desktop");
+    assert!(!interactive_window, "GUI appeared on the interactive desktop");
+}
+
 /// Starts the installed Kodi as Portal does and checks no window of it
 /// stays on screen while it starts. Run by hand, with no Kodi running:
 /// `cargo test -p portal-engine kodi_starts_hidden -- --ignored`.
@@ -454,26 +496,14 @@ fn kodi_starts_hidden() {
         let exe = std::env::var_os("KODI_EXE").map_or_else(|| PathBuf::from("kodi"), PathBuf::from);
         spawn_kodi(&exe).expect("Kodi starts")
     };
-    guard_start(pid);
-    let mut saw_window = false;
-    let mut shown_since: Option<std::time::Instant> = None;
-    let mut longest = Duration::ZERO;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut visible = false;
     while std::time::Instant::now() < deadline {
-        saw_window |= !windows_of(pid).is_empty();
-        if window_visible(pid) {
-            let since = *shown_since.get_or_insert_with(std::time::Instant::now);
-            longest = longest.max(since.elapsed());
-        } else {
-            shown_since = None;
-        }
-        // A sleep here lasts up to a timer tick (about 15 ms), longer than
-        // what is being measured, so look again at once.
-        std::thread::yield_now();
+        visible |= window_visible(pid);
+        std::thread::sleep(Duration::from_millis(10));
     }
-    end_start_guard();
+    let alive = process_started(pid).is_some();
     stop_pid(pid);
-    println!("longest on screen: {longest:?}");
-    assert!(saw_window, "Kodi made no window");
-    assert!(longest < Duration::from_millis(50), "Kodi showed for {longest:?}");
+    assert!(alive, "Kodi exited during startup");
+    assert!(!visible, "Kodi appeared on the user desktop");
 }

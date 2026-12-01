@@ -1422,9 +1422,9 @@ impl Dock {
             call = call.keepalive();
         }
         let progress = self.0.ctx.progress;
-        self.run(call, move |me, _| {
+        self.run(call, move |me, out| {
             // A page showing this title's episodes refreshes what it says was watched.
-            if force {
+            if force && out.is_ok() {
                 progress.update(|p| *p = (id, p.1 + 1));
             }
             if let Some(f) = then {
@@ -1518,7 +1518,12 @@ impl Dock {
             if me.generation() != token || me.0.st.borrow().job.as_deref() != Some(&id2) {
                 return;
             }
-            let Ok(job) = out else { return };
+            let Ok(job) = out else {
+                if refresh_next {
+                    me.0.st.borrow_mut().next_asked.clear();
+                }
+                return;
+            };
             if let Some(err) = job.error.filter(|_| check_failure && job.state == JobState::Failed) {
                 me.set_status(&err);
             }

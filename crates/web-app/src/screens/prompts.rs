@@ -179,14 +179,50 @@ pub fn show(ui: &Ui, ctx: &Ctx, p: &Prompt, hooks: Hooks) {
                     l.shrink = 1.0;
                     l.min_height = Length::Px(0.0);
                 });
+            let searchable = p.options.len() >= 8;
+            let mut rows = Vec::new();
+            let prompt = Rc::new(p.clone());
             for (i, label) in p.options.iter().enumerate() {
-                let (c, pr, h) = (ctx.clone(), p.clone(), hooks.clone());
-                let b = crate::widgets::button(ui, label.as_str(), move || answer(&c, &pr, PromptAction::Submit, None, Some(i as i32), &h))
-                    .variant("option")
+                let (c, pr, h) = (ctx.clone(), prompt.clone(), hooks.clone());
+                let (name, details) = label.split_once(" — ").unwrap_or((label, ""));
+                let mut b = ui.el("p_button")
+                    .column()
+                    .gap(4.0)
                     .fill_width()
-                    .semantics(Semantics::new(Role::ListItem).label(label.clone()).action(Action::Click));
+                    .layout(|l| l.shrink = 0.0)
+                    .on_click(move || answer(&c, &pr, PromptAction::Submit, None, Some(i as i32), &h))
+                    .semantics(Semantics::new(Role::Button).label(label.clone()).action(Action::Click))
+                    .child(ui.el("p_prompt_name").fill_width().text(name.to_owned()));
+                if !details.is_empty() {
+                    b = b.child(ui.el("p_prompt_detail").fill_width().text(details.to_owned()));
+                }
+                if searchable {
+                    rows.push((label.to_lowercase(), b.clone()));
+                }
                 first.get_or_insert(b.clone());
                 list = list.child(b);
+            }
+            if searchable {
+                let empty = w::text(ui, "No matching options").hidden(true);
+                let notice = empty.clone();
+                let filter = w::text_input(ui, "Filter options").placeholder("Filter options");
+                let input = filter.clone();
+                let filter = filter.on_change(move || {
+                    let query = input.value().to_lowercase();
+                    let words: Vec<_> = query.split_whitespace().collect();
+                    let mut any = false;
+                    for (label, row) in &rows {
+                        let matches = words.iter().all(|word| label.contains(word));
+                        row.clone().hidden(!matches);
+                        any |= matches;
+                    }
+                    notice.clone().hidden(any);
+                });
+                card = card.child(filter.el().variant("portal_search").fill_width().layout(|l| {
+                    l.margin.top = 10.0;
+                    l.shrink = 0.0;
+                }));
+                list = list.child(empty);
             }
             card = card.child(list);
         }
@@ -222,6 +258,7 @@ pub fn show(ui: &Ui, ctx: &Ctx, p: &Prompt, hooks: Hooks) {
         answer(&c, &pr, PromptAction::Cancel, None, None, &h);
         true
     });
+    let max_width: f32 = if p.kind == PromptKind::Select { 960.0 } else { 704.0 };
     let c2 = card.clone();
     let layer = ui
         .el("p_prompt")
@@ -240,7 +277,7 @@ pub fn show(ui: &Ui, ctx: &Ctx, p: &Prompt, hooks: Hooks) {
         .child(card)
         .on_resize(move |size| {
             let _ = c2.clone().layout(move |l| {
-                l.width = Length::Px(704.0_f32.min(size.width - 32.0).max(0.0));
+                l.width = Length::Px(max_width.min(size.width - 32.0).max(0.0));
                 l.max_height = Length::Px((size.height - 32.0).max(0.0));
             });
         });
@@ -549,6 +586,7 @@ pub fn rules(s: &mut StyleSheet, k: &Look) {
             .padding(Insets { top: 18.4, bottom: 18.4, start: 19.2, end: 19.2 })
             .shadow(k.shadow_lift),
     );
+    s.rule("p_prompt_detail", None, States::NONE, StylePatch::default().foreground(k.muted));
     s.rule("p_prompt_copy", None, States::NONE, StylePatch::default().line_height(LineHeight::Relative(1.5)));
 }
 

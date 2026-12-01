@@ -384,29 +384,6 @@ impl Supervisor {
         Ok(self.status_locked().await)
     }
 
-    pub async fn set_window(&self, visible: bool) -> Result<Status, EngineError> {
-        let _op = self.op.lock().await;
-        let status = self.status_locked().await;
-        if !status.started_by_us {
-            return Err(EngineError::ForeignWindow);
-        }
-        let Some(pid) = status.pid else {
-            return Err(EngineError::ForeignWindow);
-        };
-        end_start_guard();
-        show_pid(pid, visible);
-        Ok(self.status_locked().await)
-    }
-
-    /// Puts a hidden Kodi on screen so a dialog can take Back. Drop hides it
-    /// again. A window that was already visible is left alone. One shot, not a hide loop.
-    pub fn reveal_for_input(&self) -> Option<InputWindow> {
-        let pids = kodi_pids();
-        let owned = load_owned(&self.config.state_path);
-        let (pid, _) = attach_decision(&pids, owned);
-        pid.map(InputWindow::reveal)
-    }
-
     /// Art from Kodi's own web server. This does not start Kodi.
     /// Credentials are parsed once. One HTTP client and a small byte cache are reused.
     pub async fn image(&self, path: &str) -> Result<(Vec<u8>, String), EngineError> {
@@ -639,6 +616,12 @@ impl Supervisor {
     }
 
     async fn ensure_locked(&self) -> Result<Status, EngineError> {
+        // Migrate an engine left running by an older Portal on the interactive desktop.
+        if let Some((pid, false)) = owned_engine(&self.config.state_path) {
+            if scan_kodi().as_deref() == Some(&[pid]) {
+                self.quit_locked().await?;
+            }
+        }
         if self.port_open().await {
             return self.attach_locked().await;
         }
@@ -710,7 +693,6 @@ impl Supervisor {
             return Err(EngineError::Message("Kodi did not open its port.".into()));
         }
         self.connect_all().await?;
-        hide_when_ready(pid).await;
         Ok(self.status_locked().await)
     }
 
@@ -939,7 +921,6 @@ fn launch_if_alone(
     // No Kodi is running, so none can write its settings over this change.
     let web = prepare_web_server(guisettings, marker);
     let pid = spawn_kodi(exe)?;
-    guard_start(pid);
     if extra_started(pid, scan_kodi().as_deref()) {
         stop_pid(pid);
         return Err(EngineError::Unavailable(ALREADY_RUNNING));
@@ -1100,18 +1081,29 @@ fn spawn_kodi(exe: &Path) -> Result<u32, EngineError> {
     }
 }
 
-/// Starts a program whose first window stays hidden. Windows applies the
-/// start-up "hidden" to the program's first show, so Kodi's window never
-/// appears while it starts, rather than showing until Portal can hide it.
-/// No handles are passed on, so Kodi has no console input or output.
 #[cfg(windows)]
 fn spawn_hidden(exe: &Path, flags: u32) -> Option<u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        CreateProcessW, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
+        CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows_sys::Win32::System::StationsAndDesktops::{CreateDesktopW, DESKTOP_CREATEWINDOW};
+    // Keep one handle alive until Portal exits. Kodi then holds its own reference.
+    // This desktop is never switched to, even when Kodi activates a dialog.
+    static DESKTOP_OPEN: Mutex<bool> = Mutex::new(false);
+    let mut name: Vec<u16> = "PortalKodiEngine".encode_utf16().chain(Some(0)).collect();
+    let mut desktop_open = DESKTOP_OPEN.lock().unwrap_or_else(|err| err.into_inner());
+    if !*desktop_open {
+        let handle = unsafe {
+            CreateDesktopW(name.as_ptr(), std::ptr::null(), std::ptr::null(), 0,
+                DESKTOP_CREATEWINDOW, std::ptr::null())
+        };
+        if handle.is_null() {
+            return None;
+        }
+        *desktop_open = true;
+    }
     let quote = u16::from(b'"');
     let path: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
     // The program's own name, quoted, as its first argument.
@@ -1121,8 +1113,7 @@ fn spawn_hidden(exe: &Path, flags: u32) -> Option<u32> {
         .collect();
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    startup.dwFlags = STARTF_USESHOWWINDOW;
-    startup.wShowWindow = SW_HIDE as u16;
+    startup.lpDesktop = name.as_mut_ptr();
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: both strings end in a zero and outlive the call; the
     // structures are sized and zeroed as the call expects.
@@ -1151,424 +1142,29 @@ fn spawn_hidden(exe: &Path, flags: u32) -> Option<u32> {
     Some(info.dwProcessId)
 }
 
-async fn hide_when_ready(pid: u32) {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let windows = windows_of(pid);
-        if !windows.is_empty() {
-            for hwnd in windows {
-                show_hwnd(hwnd, false);
-            }
-            return;
-        }
-        if Instant::now() >= deadline {
-            return;
-        }
-        sleep(Duration::from_millis(200)).await;
-    }
-}
-
-fn show_pid(pid: u32, visible: bool) {
-    for hwnd in windows_of(pid) {
-        show_hwnd(hwnd, visible);
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PlacedWindow {
-    hwnd: isize,
-    left: i32,
-    top: i32,
-    width: i32,
-    height: i32,
-}
-
-/// Show the only running Kodi without activating it, so a dialog close
-/// animation can finish. Drop hides it again. Two Kodi processes are left alone.
-pub(crate) fn reveal_player_window() -> Option<InputWindow> {
-    let pids = kodi_pids();
-    if pids.len() != 1 {
-        return None;
-    }
-    Some(InputWindow::reveal(pids[0]))
-}
-
-/// Show Kodi for a yes/no answer without first parking it off the monitor.
-/// Parking it there makes Select look successful while the dialog never receives it.
-pub(crate) fn hide_player() {
-    let pids = kodi_pids();
-    if pids.len() == 1 {
-        show_pid(pids[0], false);
-    }
-}
-
-pub(crate) fn reveal_player_for_answer() -> Option<InputWindow> {
-    let pids = kodi_pids();
-    if pids.len() != 1 {
-        return None;
-    }
-    let window = InputWindow::open_for_answer(pids[0]);
-    window.show_activated();
-    Some(window)
-}
-
-/// Holds a Kodi window on screen for one dialog action.
-pub struct InputWindow {
-    was_visible: bool,
-    origin: Vec<PlacedWindow>,
-    restored: bool,
-}
-
-impl InputWindow {
-    fn reveal(pid: u32) -> Self {
-        let was_visible = window_visible(pid);
-        // Every top-level window. A titled splash can be the only "Kodi"
-        // hwnd while the dialog's window stays hidden and never animates.
-        let origin = windows_of(pid)
-            .into_iter()
-            .filter_map(|hwnd| {
-                let (left, top, right, bottom) = window_rect(hwnd)?;
-                Some(PlacedWindow {
-                    hwnd,
-                    left,
-                    top,
-                    width: (right - left).max(1),
-                    height: (bottom - top).max(1),
-                })
-            })
-            .collect();
-        let window = Self {
-            was_visible,
-            origin,
-            restored: false,
-        };
-        if begin_reveal(&window.origin, was_visible) && !was_visible {
-            window.present();
-        }
-        window
-    }
-
-    /// Remember where Kodi was, and leave it there. The caller shows it on
-    /// the work area. `reveal` parks a hidden player off-screen first, which
-    /// a yes/no click must not do.
-    fn open_for_answer(pid: u32) -> Self {
-        let was_visible = window_visible(pid);
-        let origin = windows_of(pid)
-            .into_iter()
-            .filter_map(|hwnd| {
-                let (left, top, right, bottom) = window_rect(hwnd)?;
-                Some(PlacedWindow {
-                    hwnd,
-                    left,
-                    top,
-                    width: (right - left).max(1),
-                    height: (bottom - top).max(1),
-                })
-            })
-            .collect();
-        let window = Self {
-            was_visible,
-            origin,
-            restored: false,
-        };
-        let _ = begin_reveal(&window.origin, was_visible);
-        window
-    }
-
-    /// Kodi was hidden before this reveal, so it goes back to hidden.
-    pub fn was_hidden(&self) -> bool {
-        !self.was_visible
-    }
-
-    pub fn assert_shown(&self) {
-        if !self.was_visible {
-            self.present();
-        }
-    }
-
-    /// Put Kodi back where it was and show it, without activating it.
-    /// `present` parks the window off the monitor so a busy add-on does not flash
-    /// a black box. A yes/no click from there starts to close and then stays
-    /// open, so the same question comes back.
-    pub fn show_for_answer(&self) {
-        for window in &self.origin {
-            let (x, y, width, height) = onscreen_place(window);
-            place_window_inactive(window.hwnd, x, y, width, height);
-            show_inactive(window.hwnd);
-        }
-    }
-
-    /// Show Kodi and let it take focus. A yes/no button ignores Left and
-    /// Select while the window is only shown without activation. This is not
-    /// used while an add-on is busy: activating Kodi then makes Windows close it.
-    pub fn show_activated(&self) {
-        for window in &self.origin {
-            let (x, y, width, height) = onscreen_place(window);
-            place_window_with(window.hwnd, x, y, width, height, false);
-            show_hwnd(window.hwnd, true);
-        }
-    }
-
-    fn present(&self) {
-        // Activation makes Windows close a Kodi whose screen thread is busy in an add-on.
-        for window in &self.origin {
-            let width = window.width.max(960);
-            let height = window.height.max(540);
-            // Shown is what lets Kodi animate; on screen it only flashes a black box.
-            let (x, y) = offscreen_spot(window, width, height).unwrap_or_else(beyond_desktop);
-            place_window_inactive(window.hwnd, x, y, width, height);
-            show_inactive(window.hwnd);
-        }
-    }
-
-    fn restore_now(&mut self) {
-        if self.restored {
-            return;
-        }
-        self.restored = true;
-        // The outermost reveal's places: an inner reveal saw Kodi already
-        // moved on screen, and may be the last one to end.
-        let Some(origin) = end_reveal() else {
-            return;
-        };
-        for window in &origin {
-            // Hidden first, then moved back while hidden: a move that also
-            // shows the window would put Kodi on screen at its old place
-            // for a moment. Inactive, as in present(): an activating move
-            // during a busy add-on makes Windows close Kodi.
-            show_hwnd(window.hwnd, false);
-            place_hidden(
-                window.hwnd,
-                window.left,
-                window.top,
-                window.width,
-                window.height,
-            );
-        }
-    }
-}
-
-impl Drop for InputWindow {
-    fn drop(&mut self) {
-        self.restore_now();
-    }
-}
-
-/// Counts a reveal. The outermost one keeps where Kodi's windows were and
-/// whether Kodi was hidden. Returns true for the outermost reveal.
-fn begin_reveal(origin: &[PlacedWindow], was_visible: bool) -> bool {
-    let mut saved = REVEAL_ORIGIN.lock().unwrap_or_else(|err| err.into_inner());
-    let depth = REVEAL_DEPTH.fetch_add(1, Ordering::SeqCst);
-    if depth == 0 {
-        REVEAL_HIDE.store(!was_visible, Ordering::SeqCst);
-        *saved = origin.to_vec();
-    }
-    depth == 0
-}
-
-/// Ends a reveal. When the last one ends and Kodi was hidden before the
-/// first, returns the places the outermost reveal saw.
-fn end_reveal() -> Option<Vec<PlacedWindow>> {
-    let mut saved = REVEAL_ORIGIN.lock().unwrap_or_else(|err| err.into_inner());
-    let prev = REVEAL_DEPTH.fetch_sub(1, Ordering::SeqCst);
-    if prev != 1 {
-        return None;
-    }
-    let origin = std::mem::take(&mut *saved);
-    REVEAL_HIDE.load(Ordering::SeqCst).then_some(origin)
-}
-
-/// A place just past an edge of the monitor the window was on, clear of every
-/// screen. Kodi still finds that monitor nearest, so it keeps its screen
-/// setting. None when every side runs into another screen.
-#[cfg(windows)]
-fn offscreen_spot(window: &PlacedWindow, width: i32, height: i32) -> Option<(i32, i32)> {
-    use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-        MONITOR_DEFAULTTONULL,
-    };
-    const GAP: i32 = 64;
-    let rect = |x: i32, y: i32, w: i32, h: i32| RECT {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    };
-    let was = rect(window.left, window.top, window.width, window.height);
-    let home = unsafe { MonitorFromRect(&was, MONITOR_DEFAULTTONEAREST) };
-    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    if home.is_null() || unsafe { GetMonitorInfoW(home, &mut info) } == 0 {
-        return None;
-    }
-    let screen = info.rcMonitor;
-    [
-        (screen.right + GAP, screen.top),
-        (screen.left - width - GAP, screen.top),
-        (screen.left, screen.bottom + GAP),
-        (screen.left, screen.top - height - GAP),
-    ]
-    .into_iter()
-    .find(|&(x, y)| {
-        let spot = rect(x, y, width, height);
-        unsafe {
-            MonitorFromRect(&spot, MONITOR_DEFAULTTONULL).is_null()
-                && MonitorFromRect(&spot, MONITOR_DEFAULTTONEAREST) == home
-        }
-    })
-}
-
-/// Just past the right edge of every monitor together, for when each side
-/// of Kodi's own monitor has another one beside it.
-#[cfg(windows)]
-fn beyond_desktop() -> (i32, i32) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    };
-    let (left, width, top) = unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-        )
-    };
-    (left.saturating_add(width).saturating_add(64), top)
-}
-
-/// A spot on the monitor work area. The saved place is kept when it already
-/// sits on that area. A window parked off every screen is brought back,
-/// because a dialog there never finishes.
-#[cfg(windows)]
-fn onscreen_place(window: &PlacedWindow) -> (i32, i32, i32, i32) {
-    use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
-    let saved = RECT {
-        left: window.left,
-        top: window.top,
-        right: window.left.saturating_add(window.width),
-        bottom: window.top.saturating_add(window.height),
-    };
-    let home = unsafe { MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST) };
-    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    if home.is_null() || unsafe { GetMonitorInfoW(home, &mut info) } == 0 {
-        return (
-            window.left,
-            window.top,
-            window.width.max(1),
-            window.height.max(1),
-        );
-    }
-    let work = info.rcWork;
-    let on_work = window.width > 80
-        && window.height > 80
-        && window.left < work.right
-        && saved.right > work.left
-        && window.top < work.bottom
-        && saved.bottom > work.top;
-    if on_work {
-        return (window.left, window.top, window.width, window.height);
-    }
-    let span_x = (work.right - work.left).max(1);
-    let span_y = (work.bottom - work.top).max(1);
-    let width = window.width.max(960).min(span_x);
-    let height = window.height.max(540).min(span_y);
-    let x = work.left + ((span_x - width) / 2).max(0);
-    let y = work.top + ((span_y - height) / 2).max(0);
-    (x, y, width, height)
-}
-
-#[cfg(windows)]
-fn window_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
-    use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    let ok = unsafe { GetWindowRect(hwnd as usize as _, &mut rect) };
-    if ok == 0 {
-        None
-    } else {
-        Some((rect.left, rect.top, rect.right, rect.bottom))
-    }
-}
-
-fn place_window_inactive(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
-    place_window_with(hwnd, x, y, width, height, true);
-}
-
-#[cfg(windows)]
-fn place_window_with(hwnd: isize, x: i32, y: i32, width: i32, height: i32, inactive: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    };
-    let mut flags = SWP_NOZORDER | SWP_SHOWWINDOW;
-    if inactive {
-        flags |= SWP_NOACTIVATE;
-    }
-    unsafe {
-        SetWindowPos(
-            hwnd as usize as _,
-            std::ptr::null_mut(),
-            x,
-            y,
-            width.max(1),
-            height.max(1),
-            flags,
-        );
-    }
-}
-
-/// Moves and sizes a window without showing or activating it.
-#[cfg(windows)]
-fn place_hidden(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
-    };
-    unsafe {
-        SetWindowPos(
-            hwnd as usize as _,
-            std::ptr::null_mut(),
-            x,
-            y,
-            width.max(1),
-            height.max(1),
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-}
-
-#[cfg(windows)]
-fn show_inactive(hwnd: isize) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNA};
-    unsafe {
-        ShowWindow(hwnd as usize as _, SW_SHOWNA);
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct OwnedFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owned_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     started: Option<u64>,
+    #[serde(default)]
+    private_display: bool,
 }
 
 /// The Kodi this Portal started, when that same process still runs. A saved
 /// id alone could name a later Kodi that reused it after a restart, so the
 /// process's start time must match too.
 fn load_owned(path: &Path) -> Option<u32> {
+    owned_engine(path).map(|(pid, _)| pid)
+}
+
+fn owned_engine(path: &Path) -> Option<(u32, bool)> {
     let text = fs::read_to_string(path).ok()?;
     let file: OwnedFile = serde_json::from_str(&text).ok()?;
     let pid = file.owned_pid.filter(|pid| *pid > 0)?;
     let started = file.started?;
-    (process_started(pid) == Some(started)).then_some(pid)
+    (process_started(pid) == Some(started)).then_some((pid, file.private_display))
 }
 
 fn save_owned(path: &Path, pid: Option<u32>) -> Result<(), EngineError> {
@@ -1579,6 +1175,7 @@ fn save_owned(path: &Path, pid: Option<u32>) -> Result<(), EngineError> {
     let body = serde_json::to_string(&OwnedFile {
         owned_pid: pid,
         started: pid.and_then(process_started),
+        private_display: pid.is_some(),
     })
     .map_err(|err| EngineError::Message(err.to_string()))?;
     let tmp = path.with_extension("json.tmp");
@@ -1742,7 +1339,7 @@ async fn fetch_image(
         creds.port,
         percent_encode(path)
     );
-    let response = client
+    let mut response = client
         .get(url)
         .basic_auth(&creds.username, Some(&creds.password))
         .send()
@@ -1757,15 +1354,20 @@ async fn fetch_image(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(|value| value.split(';').next().unwrap_or(value).trim().to_string());
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| EngineError::Message("Kodi image could not be read.".into()))?;
-    if bytes.len() > 20 * 1024 * 1024 {
-        return Err(EngineError::Message("Kodi image could not be read.".into()));
+    const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+    let unreadable = || EngineError::Message("Kodi image could not be read.".into());
+    if response.content_length().is_some_and(|len| len > MAX_IMAGE_BYTES as u64) {
+        return Err(unreadable());
     }
-    let sniffed = sniff_image(&bytes);
-    Ok((bytes.to_vec(), content_type.unwrap_or(sniffed)))
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| unreadable())? {
+        if chunk.len() > MAX_IMAGE_BYTES - bytes.len() {
+            return Err(unreadable());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let content_type = content_type.unwrap_or_else(|| sniff_image(&bytes));
+    Ok((bytes, content_type))
 }
 
 fn sniff_image(bytes: &[u8]) -> String {
@@ -1972,117 +1574,6 @@ static WINDOW_GATE: Mutex<()> = Mutex::new(());
 static WINDOW_FOUND: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 #[cfg(windows)]
 static WINDOW_PID: AtomicU32 = AtomicU32::new(0);
-/// Overlapping reveals share one show. Only the last drop hides Kodi.
-static REVEAL_DEPTH: AtomicU32 = AtomicU32::new(0);
-static REVEAL_HIDE: AtomicBool = AtomicBool::new(false);
-/// Where Kodi's windows were before the outermost reveal.
-static REVEAL_ORIGIN: Mutex<Vec<PlacedWindow>> = Mutex::new(Vec::new());
-/// The Kodi Portal just started, kept hidden while it starts; 0 for none.
-static START_GUARD: AtomicU32 = AtomicU32::new(0);
-/// How long a starting Kodi is kept hidden: past the port wait, for the
-/// skin and add-ons that load after the port opens.
-const START_GUARD_FOR: Duration = Duration::from_secs(45);
-const START_GUARD_EVERY: Duration = Duration::from_millis(10);
-
-/// Keeps a Kodi that Portal started hidden while it starts. Starting it
-/// hidden covers its first show, but Kodi can show its main window again as
-/// it starts, placing it on a monitor as it does. Windows reports each show
-/// to this thread as it happens, and the window is hidden at once, before
-/// the screen is next drawn; a look every few milliseconds backs that up.
-/// A reveal for a dialog, or the viewer showing Kodi, is left alone.
-#[cfg(windows)]
-fn guard_start(pid: u32) {
-    START_GUARD.store(pid, Ordering::SeqCst);
-    std::thread::spawn(move || {
-        use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage,
-            EVENT_OBJECT_SHOW, MSG, PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT,
-        };
-        // SAFETY: the hook calls back on this thread, which pumps its
-        // messages below and removes the hook before it ends.
-        let hook = unsafe {
-            SetWinEventHook(
-                EVENT_OBJECT_SHOW,
-                EVENT_OBJECT_SHOW,
-                std::ptr::null_mut(),
-                Some(on_start_show),
-                pid,
-                0,
-                WINEVENT_OUTOFCONTEXT,
-            )
-        };
-        let deadline = std::time::Instant::now() + START_GUARD_FOR;
-        let wait = START_GUARD_EVERY.as_millis() as u32;
-        let mut msg: MSG = unsafe { std::mem::zeroed() };
-        while std::time::Instant::now() < deadline && START_GUARD.load(Ordering::SeqCst) == pid {
-            unsafe {
-                MsgWaitForMultipleObjects(0, std::ptr::null(), 0, wait, QS_ALLINPUT);
-                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-            if REVEAL_DEPTH.load(Ordering::SeqCst) == 0 {
-                hide_shown(pid);
-            }
-        }
-        if !hook.is_null() {
-            unsafe {
-                UnhookWinEvent(hook);
-            }
-        }
-        let _ = START_GUARD.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
-    });
-}
-
-/// A window of the starting Kodi was shown: hide it again, unless a reveal
-/// has it on screen on purpose or the guard has ended.
-#[cfg(windows)]
-unsafe extern "system" fn on_start_show(
-    _hook: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,
-    _event: u32,
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    object: i32,
-    _child: i32,
-    _thread: u32,
-    _time: u32,
-) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetWindowThreadProcessId, ShowWindow, GA_ROOT, OBJID_WINDOW, SW_HIDE,
-    };
-    if object != OBJID_WINDOW || hwnd.is_null() {
-        return;
-    }
-    // Only Kodi's own top-level windows; a control inside one is not hidden.
-    if GetAncestor(hwnd, GA_ROOT) != hwnd {
-        return;
-    }
-    let guarded = START_GUARD.load(Ordering::SeqCst);
-    let mut owner = 0u32;
-    GetWindowThreadProcessId(hwnd, &mut owner);
-    if guarded == 0 || owner != guarded || REVEAL_DEPTH.load(Ordering::SeqCst) != 0 {
-        return;
-    }
-    ShowWindow(hwnd, SW_HIDE);
-}
-
-/// Hides those of a process's windows that are on screen.
-#[cfg(windows)]
-fn hide_shown(pid: u32) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-    for hwnd in windows_of(pid) {
-        if unsafe { IsWindowVisible(hwnd as usize as _) } != 0 {
-            show_hwnd(hwnd, false);
-        }
-    }
-}
-
-/// Stops keeping a starting Kodi hidden: the viewer chose to see it.
-fn end_start_guard() {
-    START_GUARD.store(0, Ordering::SeqCst);
-}
-
 #[cfg(windows)]
 fn windows_of(pid: u32) -> Vec<isize> {
     use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
@@ -2124,15 +1615,6 @@ fn window_visible(pid: u32) -> bool {
     windows_of(pid)
         .into_iter()
         .any(|hwnd| unsafe { IsWindowVisible(hwnd as usize as _) != 0 })
-}
-
-#[cfg(windows)]
-fn show_hwnd(hwnd: isize, visible: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOW};
-    let flag = if visible { SW_SHOW } else { SW_HIDE };
-    unsafe {
-        ShowWindow(hwnd as usize as _, flag);
-    }
 }
 
 #[cfg(windows)]

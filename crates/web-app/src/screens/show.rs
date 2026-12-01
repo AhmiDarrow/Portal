@@ -116,7 +116,7 @@ pub fn folder_view(ui: &Ui, ctx: &Ctx, page: &BrowsePage, heading: &str, source:
     let last = Rc::new(std::cell::Cell::new(None::<(u32, bool, bool)>));
     let root = root.bind(move || {
         let v = version.get();
-        let phone = c.width.get() <= 720.0;
+        let phone = c.narrow.get();
         let remote = c.is_remote();
         // Only a change repaints: a rebuild empties the page for a moment, which would lose
         // the scroll position (the old page's innerHTML swap keeps it).
@@ -190,7 +190,7 @@ fn paint(ui: &Ui, ctx: &Ctx, page: &BrowsePage, view: &ShowView, heading: &str, 
             open_media_info(&u2, &c2, m, el, Some((label, run)));
         });
         let cards = page.items.iter().map(|i| browse_card::card(ui, ctx, &page.path, i, Some(view), open.clone(), info.clone())).collect();
-        browse_card::grid(ui, cards, phone)
+        browse_card::grid(ui, cards, ctx.narrow)
     };
     col.child(items)
 }

@@ -27,7 +27,7 @@ use portal_api::{
     AddonList, AddonUpdates, BrowsePage, CardList, HistoryList, Home, InstallResult, JobState, ListPut, OkBody,
     PlayAccepted, PlayJob, PlayKind, PlayRequest, Prompt, PromptAction,
     PromptAnswer, PromptBody, PromptKind, RemoveResult, RepoDetail, RepoList, SavedMap, SavedQuery,
-    SettingWrite, SettingsDoc, Source, Status, TitleDetail, TitleKind, WindowRequest,
+    SettingWrite, SettingsDoc, Source, Status, TitleDetail, TitleKind,
 };
 use portal_engine::{
     browse, pack_identity, pick_source, picks_source, play_refusal, plugin_link, run_plugin_builtin,
@@ -403,7 +403,6 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/app/logs", post(app::app_logs))
         .route("/api/engine/restart", post(engine_restart))
         .route("/api/engine/quit", post(engine_quit))
-        .route("/api/engine/window", post(engine_window))
         .route("/api/source", get(get_source).put(put_source))
         .route("/api/home", get(home))
         .route("/api/browse", get(browse_path))
@@ -539,7 +538,6 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     spawn_test_freeze();
     update::spawn_automatic(state.clone());
     spawn_stray_watch(state.clone());
-    spawn_stuck_close_watch(state.clone());
 
     let stop = state.clone();
     let mut asked = state.0.stopping.subscribe();
@@ -733,19 +731,6 @@ async fn engine_quit(State(state): State<AppState>) -> Result<Json<Status>, ApiE
         .0
         .supervisor
         .quit()
-        .await
-        .map(Json)
-        .map_err(from_engine)
-}
-
-async fn engine_window(
-    State(state): State<AppState>,
-    Json(body): Json<WindowRequest>,
-) -> Result<Json<Status>, ApiError> {
-    state
-        .0
-        .supervisor
-        .set_window(body.visible)
         .await
         .map(Json)
         .map_err(from_engine)
@@ -1168,9 +1153,6 @@ async fn run_plugin(
         run_plugin_builtin(file)
     };
     state.0.supervisor.ensure().await.map_err(from_engine)?;
-    // The confirm has to be created while Kodi is on screen. A dialog that
-    // opens on a hidden player ignores the later Yes click.
-    let _ = state.0.supervisor.set_window(true).await;
     if let Some(addon) = plugin_addon(&builtin) {
         note_run(&addon);
     }
@@ -1646,23 +1628,7 @@ async fn prompt_post(
     let _user = early::user_action(&state, false).await;
     state.0.supervisor.ensure().await.map_err(from_engine)?;
     let chosen = chosen_row(&state, &answer).await;
-    let showing = progress_cancel(&state, &answer).await;
-    let reveal = if showing {
-        state.0.supervisor.reveal_for_input()
-    } else {
-        None
-    };
-    let result = state
-        .0
-        .prompts
-        .answer_with(&answer, &|| {
-            if let Some(window) = reveal.as_ref() {
-                window.assert_shown();
-            }
-        })
-        .await;
-    drop(reveal);
-    result.map_err(from_engine)?;
+    state.0.prompts.answer(&answer).await.map_err(from_engine)?;
     if let Some(row) = chosen {
         let live = |id: &str| {
             matches!(
@@ -1686,16 +1652,6 @@ async fn chosen_row(state: &AppState, answer: &PromptAnswer) -> Option<String> {
         return None;
     }
     prompt.options.get(index).cloned()
-}
-
-async fn progress_cancel(state: &AppState, answer: &PromptAnswer) -> bool {
-    if answer.action != PromptAction::Cancel {
-        return false;
-    }
-    matches!(
-        state.0.prompts.read().await,
-        Ok(Some(prompt)) if prompt.kind == PromptKind::Progress && prompt.id == answer.id
-    )
 }
 
 async fn play_start(
@@ -2032,53 +1988,6 @@ fn spawn_stray_watch(state: AppState) {
             let client = state.0.supervisor.player_rpc();
             if state.0.player.stop_stray_playback(&client).await {
                 tracing::info!("stopped playback Kodi started on its own");
-            }
-        }
-    });
-}
-
-/// How often Portal checks that its hidden Kodi isn't stuck closing a dialog.
-const STUCK_CLOSE_EVERY: Duration = Duration::from_secs(5);
-/// Reveals for one stuck close before Portal stops putting Kodi on screen.
-const STUCK_CLOSE_TRIES: u8 = 3;
-
-/// A modal dialog that starts closing while Kodi is hidden never finishes:
-/// the close animation only runs on screen, and until it ends Kodi ignores
-/// every action, Portal's and a controller's alike. Kodi stayed that way for a
-/// day once. Seen on two checks in a row, Kodi is shown without focus until
-/// the dialog is gone.
-fn spawn_stuck_close_watch(state: AppState) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(STUCK_CLOSE_EVERY);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut seen = false;
-        let mut tries = 0u8;
-        loop {
-            tick.tick().await;
-            if *state.0.stopping.borrow() {
-                return;
-            }
-            let status = state.0.supervisor.status().await;
-            let stuck = status.state == portal_api::EngineState::Running
-                && !status.window_visible
-                && state.0.prompts.modal_close_stuck().await;
-            if !stuck {
-                seen = false;
-                tries = 0;
-                continue;
-            }
-            if !seen {
-                seen = true;
-                continue;
-            }
-            if tries >= STUCK_CLOSE_TRIES {
-                continue;
-            }
-            tries += 1;
-            if state.0.prompts.finish_modal_close().await {
-                tracing::info!("finished a dialog close hidden Kodi was stuck on");
-                seen = false;
-                tries = 0;
             }
         }
     });

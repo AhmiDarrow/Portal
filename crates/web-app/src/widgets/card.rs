@@ -216,10 +216,8 @@ pub fn list_tools(ui: &Ui, ctx: &Ctx, list: List, item: &Card, editing: Editing,
 
 fn tool_buttons(ui: &Ui, ctx: &Ctx, list: List, item: &Card, editing: Editing, changed: Rc<dyn Fn()>) -> El {
     let id = item.id.clone();
-    let ch = changed.clone();
     let rename = crate::widgets::button(ui, "Rename", move || {
         editing.set(Some((list, id.clone())));
-        ch();
     })
     .variant("quiet");
     let (c, id) = (ctx.clone(), item.id.clone());
@@ -243,7 +241,7 @@ fn tool_buttons(ui: &Ui, ctx: &Ctx, list: List, item: &Card, editing: Editing, c
 }
 
 fn rename_form(ui: &Ui, ctx: &Ctx, list: List, item: &Card, editing: Editing, changed: Rc<dyn Fn()>) -> El {
-    let (c, it, ch) = (ctx.clone(), item.clone(), changed.clone());
+    let (c, it, ch) = (ctx.clone(), item.clone(), changed);
     let save = Rc::new(move |name: String| {
         if it.id.trim().is_empty() {
             c.activity.notice("That item is gone.");
@@ -261,10 +259,7 @@ fn rename_form(ui: &Ui, ctx: &Ctx, list: List, item: &Card, editing: Editing, ch
             Err(e) => c2.activity.notice(crate::api::shown_detail(&e)),
         });
     });
-    rename(ui, ctx, &item.name, save, Rc::new(move || {
-        editing.set(None);
-        changed();
-    }))
+    rename(ui, ctx, &item.name, save, Rc::new(move || editing.set(None)))
 }
 
 /// The rename form (main.ts `renameForm`, `.rename`): the name field, focused with its text

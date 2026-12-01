@@ -604,18 +604,9 @@ async fn run_search_action(
     path: &str,
     query: &str,
 ) -> Result<BrowsePage, EngineError> {
-    // A hidden player never shows the search keyboard, and a busy dialog
-    // often covers it. Keep the player shown, parked off every monitor,
-    // until the add-on switches to the results folder: the keyboard takes
-    // text there, and the viewer never sees Kodi.
-    let shown = crate::process::reveal_player_window();
-    if let Some(window) = &shown {
-        window.assert_shown();
-    }
     let before = container_folder(dialog_client).await;
     let builtin = run_plugin_builtin(path);
     if let Err(err) = crate::event::run_settings_builtin(settings, &builtin).await {
-        drop(shown);
         return Err(err);
     }
     let started = Instant::now();
@@ -627,9 +618,6 @@ async fn run_search_action(
             break browse(browse_client, &next).await;
         }
         if !typed && keyboard_open(dialog_client).await {
-            if let Some(window) = &shown {
-                window.assert_shown();
-            }
             uncover_keyboard(dialog_client).await;
             // One try: a keyboard that will not take the text still has to
             // end within the search budget.
@@ -649,7 +637,6 @@ async fn run_search_action(
         }
         tokio::time::sleep(POLL_PAUSE.min(SEARCH_BUDGET - elapsed)).await;
     };
-    drop(shown);
     page
 }
 
@@ -1459,10 +1446,6 @@ async fn type_search(dialog: &KodiClient, query: &str) -> bool {
             .await
         {
             if keyboard_window(&props) {
-                let shown = crate::process::reveal_player_window();
-                if let Some(window) = &shown {
-                    window.assert_shown();
-                }
                 uncover_keyboard(dialog).await;
                 let _ = dialog
                     .call(
@@ -1472,7 +1455,6 @@ async fn type_search(dialog: &KodiClient, query: &str) -> bool {
                     )
                     .await;
                 tokio::time::sleep(Duration::from_millis(400)).await;
-                drop(shown);
                 return true;
             }
         }

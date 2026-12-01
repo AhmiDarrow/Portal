@@ -1584,7 +1584,13 @@ body.theater #dock-close { margin: 0; }
 }
 .prompt-list::-webkit-scrollbar { width: 10px; }
 .prompt-list::-webkit-scrollbar-thumb { background: var(--line); border-radius: 99px; }
+.prompt-card.prompt-select { width: min(60rem, 100%); }
+.prompt-select > input { margin-top: 0.625rem; }
+.prompt-list button[hidden] { display: none; }
+.prompt-option-details { display: block; margin-top: 0.25rem; color: var(--muted); }
 .prompt-list button {
+  display: block;
+  flex: none;
   width: 100%;
   text-align: left;
   white-space: normal;

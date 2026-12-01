@@ -44,23 +44,27 @@ export async function loadSaved(ids: string[], wanted: () => boolean = () => tru
   const unique = [...new Set(ids.filter((id) => !!id))];
   if (!unique.length) return;
   const started = seq;
-  let items: unknown;
-  try {
-    items = (await api.saved(unique)).items;
-  } catch {
-    return;
+  for (let start = 0; start < unique.length; start += 1000) {
+    if (!wanted()) return;
+    const batch = unique.slice(start, start + 1000);
+    let items: unknown;
+    try {
+      items = (await api.saved(batch)).items;
+    } catch {
+      continue;
+    }
+    if (!wanted()) return;
+    if (!items || typeof items !== "object" || Array.isArray(items)) return;
+    const rows = items as Record<string, unknown>;
+    for (const id of batch) {
+      const row = rows[id];
+      if (!row || typeof row !== "object") continue;
+      if ((touched.get(id) ?? 0) > started) continue;
+      const value = row as Record<string, unknown>;
+      states.set(id, { watchlist: value.watchlist === true, bookmarks: value.bookmarks === true });
+    }
+    paintSaved();
   }
-  if (!wanted()) return;
-  if (!items || typeof items !== "object" || Array.isArray(items)) return;
-  const rows = items as Record<string, unknown>;
-  for (const id of unique) {
-    const row = rows[id];
-    if (!row || typeof row !== "object") continue;
-    if ((touched.get(id) ?? 0) > started) continue;
-    const value = row as Record<string, unknown>;
-    states.set(id, { watchlist: value.watchlist === true, bookmarks: value.bookmarks === true });
-  }
-  paintSaved();
 }
 
 function tip(list: SaveList, on: boolean, name: string): string {

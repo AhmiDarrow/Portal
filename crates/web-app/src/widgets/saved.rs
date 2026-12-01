@@ -103,34 +103,35 @@ pub fn note(id: &str, watchlist: Option<bool>, bookmarks: Option<bool>) {
 /// Fetches the state of `ids` in one request, then repaints every toggle, unless `wanted`
 /// says the page moved on.
 pub fn load(ctx: &Ctx, ids: Vec<String>, wanted: impl Fn() -> bool + 'static) {
-    let mut unique: Vec<String> = Vec::new();
-    for id in ids {
-        if !id.is_empty() && !unique.contains(&id) {
-            unique.push(id);
-        }
-    }
-    if unique.is_empty() {
-        return;
-    }
+    let unique: HashSet<_> = ids.into_iter().filter(|id| !id.is_empty()).collect();
+    let ids: Vec<_> = unique.into_iter().collect();
     let started = STORE.with(|s| s.borrow().seq);
-    let asked = unique.clone();
-    ctx.api.run(api::saved(&unique), &Cancel::new(), move |out| {
-        let Ok(map) = out else { return };
-        if !wanted() {
-            return;
-        }
-        STORE.with(|s| {
-            let mut s = s.borrow_mut();
-            for id in &asked {
-                let Some(row) = map.items.get(id) else { continue };
-                if s.touched.get(id).copied().unwrap_or(0) > started {
-                    continue;
+    let wanted = Rc::new(wanted);
+    for batch in ids.chunks(1000) {
+        let wanted = wanted.clone();
+        ctx.api.run(api::saved(batch), &Cancel::new(), move |out| {
+            let Ok(map) = out else { return };
+            if !wanted() {
+                return;
+            }
+            let changed = STORE.with(|s| {
+                let mut s = s.borrow_mut();
+                let mut changed = false;
+                for (id, row) in map.items {
+                    if s.touched.get(&id).copied().unwrap_or(0) <= started
+                        && s.states.get(&id).copied().unwrap_or_default() != row
+                    {
+                        s.states.insert(id, row);
+                        changed = true;
+                    }
                 }
-                s.states.insert(id.clone(), *row);
+                changed
+            });
+            if changed {
+                bump();
             }
         });
-        bump();
-    });
+    }
 }
 
 fn list_of(list: List, st: SavedState) -> bool {

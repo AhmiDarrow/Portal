@@ -37,12 +37,12 @@ pub fn view(ui: &Ui, ctx: &Ctx) -> El {
     let keep = KeepRow::default();
     let (c, at) = (ctx.clone(), ctx.router.route_untracked());
     let root = w::column(ui).fill_width().bind(move || {
-        let _ = again.get();
+        let generation = again.get();
         untrack(|| {
             let ticket = c.activity.begin(Owner::Page, describe_library(Library::History), 350);
             let (c2, at2) = (c.clone(), at.clone());
             c.api.run(api::history(), &Cancel::new(), move |out| {
-                if c2.router.route_untracked() != at2 {
+                if c2.router.route_untracked() != at2 || again.get_untracked().ok() != Some(generation) {
                     return;
                 }
                 c2.activity.end(ticket);
@@ -62,7 +62,7 @@ pub fn view(ui: &Ui, ctx: &Ctx) -> El {
         untrack(|| {
             r2.clear();
             let el = match now {
-                Err(e) => w::text(&u, e).variant("error"),
+                Err(e) => crate::widgets::page::load_error(&u, e, refresh.clone()),
                 Ok(body) => paint(&u, &c, &body, remote, editing, refresh.clone(), &keep),
             };
             let _ = r2.clone().child(el);
@@ -79,10 +79,12 @@ fn paint(ui: &Ui, ctx: &Ctx, body: &HistoryList, remote: bool, editing: Editing,
         head = head.child(button(ui, "Clear all", move || {
             let (c2, r2) = (c.clone(), r.clone());
             crate::screens::prompts::confirm(&u, "Clear all history?", move || {
-                editing.set(None);
                 let (c3, r3) = (c2.clone(), r2.clone());
                 c2.api.run(api::clear_history(), &Cancel::new(), move |out| match out {
-                    Ok(_) => r3(),
+                    Ok(_) => {
+                        editing.set(None);
+                        r3();
+                    }
                     Err(e) => c3.activity.notice(shown_detail(&e)),
                 });
             });
@@ -108,10 +110,25 @@ pub fn facts(ui: &Ui, e: &HistoryEntry) -> String {
 
 
 fn row(ui: &Ui, ctx: &Ctx, e: &HistoryEntry, editing: Editing, refresh: Rc<dyn Fn()>) -> El {
+    let host = w::column(ui).fill_width();
+    let (element, u, c, entry) = (host.clone(), ui.clone(), ctx.clone(), e.clone());
+    let last = std::cell::Cell::new(None);
+    host.bind(move || {
+        let open = editing.with(|slot| *slot == Some(entry.slot));
+        if last.replace(Some(open)) == Some(open) {
+            return;
+        }
+        untrack(|| {
+            element.clear();
+            let _ = element.clone().child(row_content(&u, &c, &entry, editing, open, refresh.clone()));
+        });
+    })
+}
+
+fn row_content(ui: &Ui, ctx: &Ctx, e: &HistoryEntry, editing: Editing, editing_this: bool, refresh: Rc<dyn Fn()>) -> El {
     let resume = if e.finished { None } else { resume_of(Some(e.position)) };
-    let editing_this = editing.get_untracked().ok().flatten() == Some(e.slot);
     let title = if editing_this {
-        let (c, slot, r, r2) = (ctx.clone(), e.slot, refresh.clone(), refresh.clone());
+        let (c, slot, r) = (ctx.clone(), e.slot, refresh.clone());
         let at = HistoryTitle { id: Some(e.id.clone()), season: e.season, episode: e.episode };
         let save = Rc::new(move |name: String| {
             let (c2, r3) = (c.clone(), r.clone());
@@ -123,10 +140,7 @@ fn row(ui: &Ui, ctx: &Ctx, e: &HistoryEntry, editing: Editing, refresh: Rc<dyn F
                 Err(err) => c2.activity.notice(shown_detail(&err)),
             });
         });
-        card::rename(ui, ctx, &e.name, save, Rc::new(move || {
-            editing.set(None);
-            r2();
-        }))
+        card::rename(ui, ctx, &e.name, save, Rc::new(move || editing.set(None)))
     } else {
         ui.el("p_history_name").text(e.name.clone())
     };
@@ -173,10 +187,8 @@ fn row(ui: &Ui, ctx: &Ctx, e: &HistoryEntry, editing: Editing, refresh: Rc<dyn F
 /// Rename and Remove (main.ts `historyTools`).
 fn tools(ui: &Ui, ctx: &Ctx, e: &HistoryEntry, editing: Editing, refresh: Rc<dyn Fn()>) -> El {
     let slot = e.slot;
-    let r1 = refresh.clone();
     let rename = button(ui, "Rename", move || {
         editing.set(Some(slot));
-        r1();
     })
     .variant("quiet");
     let (c, at) = (ctx.clone(), HistoryTitle { id: Some(e.id.clone()), season: e.season, episode: e.episode });

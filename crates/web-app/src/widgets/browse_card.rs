@@ -119,15 +119,20 @@ pub fn card(ui: &Ui, ctx: &Ctx, folder: &str, item: &BrowseItem, view: Option<&S
 }
 
 /// `.grid`: as many 180 px columns as fit (140 px on a phone), 0.9rem apart (0.6rem).
-pub fn grid(ui: &Ui, cards: Vec<El>, phone: bool) -> El {
-    let min = if phone { 140.0 } else { 180.0 };
-    let gap = if phone { 9.6 } else { 14.4 };
-    ui.el("p_grid").fill_width().children(cards).layout(move |l| {
-        l.display = Display::Grid;
-        l.columns = vec![Track::Repeat(Repeat::AutoFill, vec![Track::MinMax(Box::new(Track::Px(min)), Box::new(Track::Fr(1.0)))])];
-        l.gap = (gap, gap);
-        l.width = Length::Percent(1.0);
-        l.shrink = 0.0;
+pub fn grid(ui: &Ui, cards: Vec<El>, narrow: remedy_ui::reactive::Signal<bool>) -> El {
+    let grid = ui.el("p_grid").fill_width().children(cards);
+    let element = grid.clone();
+    grid.bind(move || {
+        let phone = narrow.get();
+        let min = if phone { 140.0 } else { 180.0 };
+        let gap = if phone { 9.6 } else { 14.4 };
+        let _ = element.clone().layout(move |l| {
+            l.display = Display::Grid;
+            l.columns = vec![Track::Repeat(Repeat::AutoFill, vec![Track::MinMax(Box::new(Track::Px(min)), Box::new(Track::Fr(1.0)))])];
+            l.gap = (gap, gap);
+            l.width = Length::Percent(1.0);
+            l.shrink = 0.0;
+        });
     })
 }
 

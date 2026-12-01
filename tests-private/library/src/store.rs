@@ -204,6 +204,16 @@ fn history_edit_and_remove_use_the_stored_row() {
             )
             .unwrap();
     }
+    let temporary = store.path.with_extension("json.tmp");
+    fs::create_dir(&temporary).unwrap();
+    let before = serde_json::to_value(&store.doc).unwrap();
+    assert!(store.rename_history(1, "Failed rename").is_err());
+    assert_eq!(serde_json::to_value(&store.doc).unwrap(), before);
+    assert!(store.delete_history(0).is_err());
+    assert_eq!(serde_json::to_value(&store.doc).unwrap(), before);
+    assert!(store.clear_history().is_err());
+    assert_eq!(serde_json::to_value(&store.doc).unwrap(), before);
+    fs::remove_dir(temporary).unwrap();
     let newest = store.history();
     assert_eq!(newest[0].name, "Second");
     assert_eq!(newest[0].slot, 1);

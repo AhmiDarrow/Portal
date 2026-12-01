@@ -17,6 +17,19 @@ pub fn h1(ui: &Ui, text: &str) -> El {
     w::heading(ui, 1, text.to_owned()).layout(|l| l.margin = Insets { top: 0.0, bottom: 9.6, start: 0.0, end: 0.0 })
 }
 
+/// Retry a failed page read in place. The next response replaces this control.
+pub fn load_error(ui: &Ui, message: String, retry: Rc<dyn Fn()>) -> El {
+    let busy = remedy_ui::reactive::Signal::new(false);
+    w::column(ui).align(Align::Start).gap(8.0)
+        .child(w::text(ui, message).variant("error"))
+        .child(crate::widgets::button(ui, "Try again", move || {
+            if !busy.get_untracked().unwrap_or(true) {
+                busy.set(true);
+                retry();
+            }
+        }).disabled(move || busy.get()))
+}
+
 /// An `h1` with a count after it (`h1 .count`: 0.55em in the text face, muted, middle-aligned).
 pub fn h1_count(ui: &Ui, text: &str, count: Option<usize>) -> El {
     let Some(n) = count else { return h1(ui, text) };

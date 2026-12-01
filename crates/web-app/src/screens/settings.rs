@@ -333,7 +333,7 @@ fn app_menu_items(ctx: &Ctx, s: State, local: bool) -> Vec<w::MenuItem> {
         move |on| save_app(&c, s, true, on),
     ).disabled(move || a.busy.get() || !a.data.with(|v| v.as_ref().is_some_and(|v| card_name(&v.encoder.card).is_some()))));
     let c = ctx.clone();
-    items.push(MenuItem::new("Restart Kodi engine", move || engine_call(&c, s, Some(ServerAction::Restart)))
+    items.push(MenuItem::new("Restart Kodi engine", move || engine_call(&c, s, ServerAction::Restart))
         .disabled(move || s.status.busy.get()));
     let c = ctx.clone();
     items.push(MenuItem::new("Restart Portal server", move || restart_for_cast(&c, s))
@@ -1508,22 +1508,19 @@ fn engine_card(ui: &Ui, ctx: &Ctx, s: State) -> El {
         let msg = st.error.get();
         p2.set_if_changed(if e.is_empty() { msg } else { e });
     });
-    let visible = move || st.data.with(|v| v.as_ref().is_some_and(|v| v.window_visible));
-    let (c1, c2, c3) = (ctx.clone(), ctx.clone(), ctx.clone());
-    let window_label = move || if visible() { "Hide Kodi window".to_owned() } else { "Show Kodi window".to_owned() };
+    let (c2, c3) = (ctx.clone(), ctx.clone());
     card.child(when(w::text(ui, move || problem.get()).variant("error"), move || !problem.with(String::is_empty)))
         .child(
             row(ui, false)
                 .padding(Insets { top: 9.6, bottom: 0.0, start: 0.0, end: 0.0 })
-                .child(button(ui, window_label, move || engine_call(&c1, s, None)))
-                .child(button(ui, "Restart Kodi engine", move || engine_call(&c2, s, Some(ServerAction::Restart))))
+                .child(button(ui, "Restart Kodi engine", move || engine_call(&c2, s, ServerAction::Restart)))
                 .child(button(ui, "Close Kodi engine", move || {
                     let c = c3.clone();
                     if st.busy_now() {
                         return;
                     }
                     confirm(&c3.activity.ui(), "Close the Kodi engine? Anything playing stops.", "Close", move || {
-                        engine_call(&c, s, Some(ServerAction::Quit))
+                        engine_call(&c, s, ServerAction::Quit)
                     });
                 })),
         )
@@ -1531,18 +1528,16 @@ fn engine_card(ui: &Ui, ctx: &Ctx, s: State) -> El {
 
 /// main.ts `serverCall`: one engine action at a time; a restart or quit shows in the
 /// activity panel.
-fn engine_call(ctx: &Ctx, s: State, action: Option<ServerAction>) {
+fn engine_call(ctx: &Ctx, s: State, action: ServerAction) {
     let st = s.status;
     if st.busy_now() {
         return;
     }
     st.busy.set(true);
-    let ticket = action.map(|a| ctx.activity.begin(Owner::Page, describe_server(a), 0));
-    let visible = st.data.get_untracked().ok().flatten().is_some_and(|v| v.window_visible);
+    let ticket = ctx.activity.begin(Owner::Page, describe_server(action), 0);
     let call = match action {
-        None => api::engine_window(!visible),
-        Some(ServerAction::Restart) => api::engine_restart().no_timeout(),
-        Some(ServerAction::Quit) => api::engine_quit().no_timeout(),
+        ServerAction::Restart => api::engine_restart().no_timeout(),
+        ServerAction::Quit => api::engine_quit().no_timeout(),
     };
     let c = ctx.clone();
     ctx.api.run(call, &Cancel::new(), move |out: Result<Status, ApiError>| {
@@ -1554,9 +1549,7 @@ fn engine_call(ctx: &Ctx, s: State, action: Option<ServerAction>) {
             Err(e) => st.error.set(shown_detail(&e)),
         }
         st.busy.set(false);
-        if let Some(t) = ticket {
-            c.activity.end(t);
-        }
+        c.activity.end(ticket);
     });
 }
 
@@ -1772,7 +1765,7 @@ fn jump_bar(ui: &Ui, ctx: &Ctx, targets: Vec<(&'static str, El)>) -> El {
     let holder = w::column(ui).fill_width().layout(|l| l.margin.bottom = 9.6);
     let h2 = holder.clone();
     let holder = holder.bind(move || {
-        let narrow = c.width.get() <= 720.0;
+        let narrow = c.narrow.get();
         untrack(|| {
             h2.clear();
             let mut bar = w::row(&u).gap(6.4).semantics(Semantics::new(Role::Navigation).label("Sections"));

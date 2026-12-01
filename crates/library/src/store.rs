@@ -648,18 +648,14 @@ impl Store {
     }
 
     pub fn history(&self) -> Vec<HistoryEntry> {
-        let rows: Vec<(usize, HistoryRecord)> = self
-            .doc
+        self.doc
             .history
             .iter()
             .enumerate()
             .rev()
-            .map(|(slot, record)| (slot, record.clone()))
-            .collect();
-        rows.into_iter()
             .map(|(slot, record)| {
                 let name = self.choose_title_name(record.kind, &record.id, &record.name);
-                let mut entry = history_entry(record, slot);
+                let mut entry = history_entry(record.clone(), slot);
                 entry.name = name;
                 entry
             })
@@ -701,9 +697,19 @@ impl Store {
         let id = existing.id.clone();
         let art = existing.art.clone();
         let cleaned = self.choose_title_name(kind, &id, name);
-        self.doc.history[slot].name = cleaned.clone();
+        let key = title_key(kind, &id);
+        let old_title = self.doc.titles.get(&key).cloned();
+        let old_name = std::mem::replace(&mut self.doc.history[slot].name, cleaned.clone());
         self.remember_title(kind, &id, &cleaned, art);
-        self.save()?;
+        if let Err(error) = self.save() {
+            self.doc.history[slot].name = old_name;
+            if let Some(title) = old_title {
+                self.doc.titles.insert(key, title);
+            } else {
+                self.doc.titles.remove(&key);
+            }
+            return Err(error);
+        }
         Ok(true)
     }
 
@@ -712,8 +718,11 @@ impl Store {
         if count == 0 {
             return Ok(0);
         }
-        self.doc.history.clear();
-        self.save()?;
+        let history = std::mem::take(&mut self.doc.history);
+        if let Err(error) = self.save() {
+            self.doc.history = history;
+            return Err(error);
+        }
         Ok(count)
     }
 
@@ -721,8 +730,11 @@ impl Store {
         if slot >= self.doc.history.len() {
             return Ok(false);
         }
-        self.doc.history.remove(slot);
-        self.save()?;
+        let row = self.doc.history.remove(slot);
+        if let Err(error) = self.save() {
+            self.doc.history.insert(slot, row);
+            return Err(error);
+        }
         Ok(true)
     }
 

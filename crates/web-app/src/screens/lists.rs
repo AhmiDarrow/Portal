@@ -39,12 +39,11 @@ pub fn view(ui: &Ui, ctx: &Ctx, list: List) -> El {
     let (r2, u, c) = (load.clone(), ui.clone(), ctx.clone());
     load.bind(move || {
         let Some(now) = shown.get() else { return };
-        let narrow = c.width.get() <= 720.0;
         untrack(|| {
             r2.clear();
             let el = match now {
-                Err(e) => w::text(&u, e).variant("error"),
-                Ok((body, source)) => paint(&u, &c, list, &body, source, narrow, editing, refresh.clone(), &keep),
+                Err(e) => crate::widgets::page::load_error(&u, e, refresh.clone()),
+                Ok((body, source)) => paint(&u, &c, list, &body, source, editing, refresh.clone(), &keep),
             };
             let _ = r2.clone().child(el);
             keep.restore(&u);
@@ -91,7 +90,7 @@ fn fetch(ctx: &Ctx, list: List, at: remedy_ui::router::Route, shown: Signal<Opti
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint(ui: &Ui, ctx: &Ctx, list: List, body: &CardList, source: Option<BrowseSource>, narrow: bool, editing: card::Editing, refresh: Rc<dyn Fn()>, keep: &KeepRow) -> El {
+fn paint(ui: &Ui, ctx: &Ctx, list: List, body: &CardList, source: Option<BrowseSource>, editing: card::Editing, refresh: Rc<dyn Fn()>, keep: &KeepRow) -> El {
     let heading = if list == List::Watchlist { "Watchlist" } else { "Bookmarks" };
     let n = body.items.len();
     let head = page::h1_count(ui, heading, (n > 0).then_some(n));
@@ -116,5 +115,5 @@ fn paint(ui: &Ui, ctx: &Ctx, list: List, body: &CardList, source: Option<BrowseS
         })
         .collect();
     keep.set_rows(cards.clone(), &head);
-    w::column(ui).fill_width().child(head).child(browse_card::grid(ui, cards, narrow))
+    w::column(ui).fill_width().child(head).child(browse_card::grid(ui, cards, ctx.narrow))
 }

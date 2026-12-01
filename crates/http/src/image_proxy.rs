@@ -13,9 +13,9 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
@@ -99,10 +99,35 @@ impl Limits {
 /// A fetched picture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Picture {
-    pub bytes: Vec<u8>,
+    pub bytes: Bytes,
     pub content_type: String,
     /// The site's own `Cache-Control`, passed on.
     pub cache_control: Option<String>,
+    received: Instant,
+    upstream_age: u64,
+}
+
+impl Picture {
+    fn age(&self) -> u64 {
+        self.upstream_age.saturating_add(self.received.elapsed().as_secs())
+    }
+
+    fn fresh(&self) -> bool {
+        let mut lifetime = 3600;
+        for directive in self.cache_control.as_deref().unwrap_or("").split(',') {
+            let directive = directive.trim().to_ascii_lowercase();
+            let (name, value) = directive.split_once('=').unwrap_or((&directive, ""));
+            match name.trim() {
+                "" | "public" | "immutable" | "must-revalidate" | "proxy-revalidate" => {}
+                "max-age" | "s-maxage" => {
+                    let Ok(seconds) = value.trim().trim_matches('"').parse::<u64>() else { return false };
+                    lifetime = lifetime.min(seconds);
+                }
+                _ => return false,
+            }
+        }
+        self.age() < lifetime
+    }
 }
 
 pub struct ImageProxy {
@@ -204,7 +229,16 @@ impl ImageProxy {
         if !content_type.to_ascii_lowercase().starts_with("image/") {
             return Err(fail(StatusCode::UNSUPPORTED_MEDIA_TYPE, NOT_A_PICTURE));
         }
-        let cache_control = headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let policies: Vec<_> = headers.get_all(header::CACHE_CONTROL).iter()
+            .map(|value| value.to_str().unwrap_or("no-store")).collect();
+        let cache_control = if policies.is_empty() {
+            headers.contains_key(header::EXPIRES).then(|| "no-cache".to_owned())
+        } else {
+            Some(policies.join(", "))
+        };
+        let upstream_age = headers.get(header::AGE)
+            .map_or(0, |value| value.to_str().ok().and_then(|age| age.parse().ok()).unwrap_or(u64::MAX));
+        let received = Instant::now();
         let limit = self.limits.max_bytes;
         if response.content_length().is_some_and(|n| n > limit as u64) {
             return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE));
@@ -216,13 +250,16 @@ impl ImageProxy {
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok(Picture { bytes, content_type, cache_control })
+        Ok(Picture { bytes: Bytes::from(bytes), content_type, cache_control, received, upstream_age })
     }
 
     fn cached(&self, url: &str) -> Option<Picture> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let index = cache.iter().position(|(key, _)| key == url)?;
         let entry = cache.remove(index)?;
+        if !entry.1.fresh() {
+            return None;
+        }
         let picture = entry.1.clone();
         cache.push_back(entry);
         Some(picture)
@@ -230,7 +267,7 @@ impl ImageProxy {
 
     fn store(&self, url: &str, picture: &Picture) {
         let (entries, bytes) = (self.limits.cache_entries, self.limits.cache_bytes);
-        if entries == 0 || picture.bytes.len() > bytes {
+        if entries == 0 || picture.bytes.len() > bytes || !picture.fresh() {
             return;
         }
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -256,6 +293,7 @@ pub async fn image_web(State(state): State<AppState>, Query(query): Query<WebIma
 }
 
 fn picture_response(picture: Picture) -> Response {
+    let age = picture.age();
     let cache = picture
         .cache_control
         .as_deref()
@@ -267,6 +305,7 @@ fn picture_response(picture: Picture) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, content_type);
     headers.insert(header::CACHE_CONTROL, cache);
+    headers.insert(header::AGE, HeaderValue::from(age));
     // The browser must not guess another type, and an SVG opened on its own runs nothing.
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));

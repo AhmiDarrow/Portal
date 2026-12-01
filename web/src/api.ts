@@ -607,7 +607,6 @@ export const api = {
     send<RemoveResult>("/api/addons/" + encodeURIComponent(id), jsonInit("DELETE")),
   restart: () => send<Status>("/api/engine/restart", jsonInit("POST")),
   quit: () => send<Status>("/api/engine/quit", jsonInit("POST")),
-  window: (visible: boolean) => send<Status>("/api/engine/window", jsonInit("POST", { visible })),
   castInfo: () => send<CastInfo>("/api/cast"),
   setCastLan: (lan: boolean) => send<CastInfo>("/api/cast", jsonInit("PUT", { lan })),
   app: () => send<AppInfo>("/api/app"),

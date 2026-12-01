@@ -711,9 +711,13 @@ pub fn dock(d: &Dock) -> El {
     let (target, theater, open) = (i.target, i.theater, i.open);
     let (pl, r2, st2, sd2, ts2, wd2, ch2) = (player.clone(), root.clone(), stage.clone(), side_el.clone(), theater_side.clone(), widget.clone(), chrome);
     let root = root.bind(move || {
-        let win = (ctx.width.get(), ctx.height.get());
-        let narrow = ctx.width.get() <= NARROW;
         let is_open = open.get();
+        let _ = r2.clone().hidden(!is_open);
+        if !is_open {
+            return;
+        }
+        let win = (ctx.width.get(), ctx.height.get());
+        let narrow = ctx.narrow.get();
         let mode = if pl.is_fullscreen() && !pl.is_compact() {
             Mode::Full
         } else if pl.is_compact() {
@@ -737,7 +741,6 @@ pub fn dock(d: &Dock) -> El {
             requested_height.map_or(natural, |height| height.clamp(112.0_f32.min(max), max))
         };
         video_h.set_if_changed(vh);
-        let _ = r2.clone().hidden(!is_open);
         let _ = grip.clone().hidden(mode != Mode::Normal);
         grip.clone().cursor(if narrow { Cursor::NsResize } else { Cursor::NwseResize });
         let variant = match (mode, narrow) {
@@ -897,9 +900,6 @@ pub fn dock(d: &Dock) -> El {
     // Keeps the page clear of the dock (player.ts `fitPlayingPadding`), and tells the shell
     // how the dock lies (the header stays put under a phone-sized player).
     let (ctx, pl, theater, open) = (i.ctx.clone(), player.clone(), i.theater, i.open);
-    let root = root.on_resize(move |s| {
-        let _ = s;
-    });
     let r3 = root.clone();
     let root = root.bind(move || {
         let view = DockView {
@@ -921,12 +921,13 @@ pub fn dock(d: &Dock) -> El {
     root.on_resize(move |s| {
         let win = (ctx2.width.get_untracked().unwrap_or(0.0), ctx2.height.get_untracked().unwrap_or(0.0));
         let top = r4.bounds().map_or(win.1 - s.height, |b| b.min.y);
-        ctx2.dock.update(|v| {
-            let cover = if v.open && !v.theater { (win.1 - top).max(0.0) } else { 0.0 };
-            if (v.cover - cover).abs() > 0.5 {
-                v.cover = cover;
+        if let Ok(mut view) = ctx2.dock.get_untracked() {
+            let cover = if view.open && !view.theater { (win.1 - top).max(0.0) } else { 0.0 };
+            if (view.cover - cover).abs() > 0.5 {
+                view.cover = cover;
+                ctx2.dock.set(view);
             }
-        });
+        }
     })
 }
 

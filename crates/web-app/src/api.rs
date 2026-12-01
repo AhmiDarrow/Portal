@@ -254,10 +254,6 @@ pub fn engine_restart() -> Call<Status> {
 pub fn engine_quit() -> Call<Status> {
     post("/api/engine/quit")
 }
-pub fn engine_window(visible: bool) -> Call<Status> {
-    post_json("/api/engine/window", &serde_json::json!({ "visible": visible }))
-}
-
 // ---- Library ----
 
 pub fn source() -> Call<Source> {

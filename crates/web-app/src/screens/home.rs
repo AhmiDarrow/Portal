@@ -41,16 +41,17 @@ pub fn view(ui: &Ui, ctx: &Ctx) -> El {
         }
         let src = source.get();
         let me = c.me.get();
+        let narrow = c.narrow.get();
         remedy_ui::reactive::untrack(|| {
             r2.clear();
             let body = match (h, err) {
-                (Some(h), _) => page_body(&u, &c, &h, src.as_ref(), me.is_some_and(|m| !m.this_pc), editing, refresh.clone()),
+                (Some(h), _) => page_body(&u, &c, &h, src.as_ref(), me.is_some_and(|m| !m.this_pc), narrow, editing, refresh.clone()),
                 (None, Some(e)) => {
                     let detail = match e {
                         remedy_ui::reactive::FetchError::Failed(e) => api::shown_detail(&e),
                         _ => "Portal could not load this page.".to_owned(),
                     };
-                    w::text(&u, detail).variant("error")
+                    page::load_error(&u, detail, refresh.clone())
                 }
                 (None, None) => return,
             };
@@ -69,6 +70,7 @@ fn page_body(
     home: &Home,
     source: Option<&Source>,
     remote: bool,
+    narrow: bool,
     editing: card::Editing,
     refresh: Rc<dyn Fn()>,
 ) -> El {
@@ -85,7 +87,6 @@ fn page_body(
             .child(crate::widgets::link(ui, &ctx.router, &Page::Source.path(), "Choose a video add-on", "", None))
             .child(w::text(ui, " to fill the shelves.").variant("muted")),
     };
-    let narrow = card::is_narrow(ctx.width.get_untracked().unwrap_or(1280.0));
     let width = card::shelf_width(narrow);
     let on_play = card::play_card(ctx);
     let cards = |items: &[Card], list: Option<List>| -> Vec<El> {

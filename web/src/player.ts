@@ -1255,7 +1255,11 @@ async function heartbeat(token: number): Promise<void> {
   if (!checkFailure && !refreshNext) return;
   if (refreshNext) nextAsked = id;
   const job = await api.job(id).catch(() => null);
-  if (!job || token !== generation || currentJob !== id) return;
+  if (token !== generation || currentJob !== id) return;
+  if (!job) {
+    if (refreshNext) nextAsked = "";
+    return;
+  }
   if (checkFailure && !skipping && job.state === "failed" && job.error) setStatus(job.error);
   if (refreshNext && job.next?.file) {
     currentNext = job.next;
@@ -2630,13 +2634,44 @@ function renderPrompt(prompt: Prompt | null): void {
   } else if (prompt.kind === "select") {
     const list = document.createElement("div");
     list.className = "prompt-list";
-    list.setAttribute("role", "listbox");
+    card.classList.add("prompt-select");
+    list.setAttribute("role", "group");
     list.setAttribute("aria-label", heading);
-    (prompt.options ?? []).forEach((label, index) => {
+    const options = prompt.options ?? [];
+    const rows = options.map((label, index) => {
       const choice = button(label, () => void answer(prompt, "submit", { index }));
-      choice.setAttribute("role", "option");
+      const divider = label.indexOf(" — ");
+      if (divider >= 0) {
+        const details = document.createElement("span");
+        details.className = "prompt-option-details";
+        details.textContent = label.slice(divider + 3);
+        choice.replaceChildren(label.slice(0, divider), details);
+        choice.setAttribute("aria-label", label);
+      }
       list.append(choice);
+      return { choice, text: label.toLowerCase() };
     });
+    if (rows.length >= 8) {
+      const filter = document.createElement("input");
+      filter.type = "search";
+      filter.placeholder = "Filter options";
+      filter.setAttribute("aria-label", "Filter options");
+      const empty = document.createElement("p");
+      empty.textContent = "No matching options";
+      empty.hidden = true;
+      list.append(empty);
+      filter.addEventListener("input", () => {
+        const words = filter.value.toLowerCase().trim().split(/\s+/);
+        let matches = 0;
+        for (const { choice, text } of rows) {
+          choice.hidden = !words.every(word => text.includes(word));
+          if (!choice.hidden) matches++;
+        }
+        empty.hidden = matches > 0;
+        list.scrollTop = 0;
+      });
+      card.append(filter);
+    }
     card.append(list);
     choices = list;
   } else if (prompt.kind === "yesno") {
@@ -2651,7 +2686,7 @@ function renderPrompt(prompt: Prompt | null): void {
   card.addEventListener("keydown", (event) => {
     if (event.key === "Tab") {
       // A modal question keeps Tab inside it, like the Info dialog.
-      const items = Array.from(card.querySelectorAll<HTMLElement>("input, button"));
+      const items = Array.from(card.querySelectorAll<HTMLElement>("input:not([hidden]), button:not([hidden])"));
       const first = items[0];
       const last = items[items.length - 1];
       if (first && last && event.shiftKey && document.activeElement === first) {

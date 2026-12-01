@@ -99,17 +99,17 @@ pub fn view(ui: &Ui, ctx: &Ctx, path: &str) -> El {
     });
     let source = Signal::new(SOURCE.with(|s| s.borrow().clone()));
     let path = path.to_owned();
+    advance_search();
     load(ctx, &path, shown, source);
     let (r2, u, c) = (root.clone(), ui.clone(), ctx.clone());
-    let last: Rc<RefCell<Option<(bool, bool, Option<BrowseSource>)>>> = Rc::default();
+    let last: Rc<RefCell<Option<(bool, Option<BrowseSource>)>>> = Rc::default();
     let painted: Rc<RefCell<Option<BrowsePage>>> = Rc::default();
     root.bind(move || {
         let now = shown.get();
         let src = source.get();
-        let phone = c.width.get() <= 720.0;
         let remote = c.is_remote();
         // A page that would paint the same stays (a rebuild loses the scroll position).
-        let key = Some((phone, remote, src.clone()));
+        let key = Some((remote, src.clone()));
         let page = match &now {
             Shown::Folder(p) => Some(p.clone()),
             _ => None,
@@ -123,9 +123,12 @@ pub fn view(ui: &Ui, ctx: &Ctx, path: &str) -> El {
             r2.clear();
             let el = match now {
                 Shown::Nothing => return,
-                Shown::Error(e) => w::text(&u, e).variant("error"),
-                Shown::Folder(p) => paint(&u, &c, &p, None, shown, src),
-                Shown::Results(q, p) => paint(&u, &c, &p, Some(q), shown, src),
+                Shown::Error(e) => {
+                    let (ctx, folder) = (c.clone(), path.clone());
+                    crate::widgets::page::load_error(&u, e, Rc::new(move || load(&ctx, &folder, shown, source)))
+                },
+                Shown::Folder(p) => paint(&u, &c, &path, &p, None, shown, source),
+                Shown::Results(q, p) => paint(&u, &c, &path, &p, Some(q), shown, source),
             };
             let _ = r2.clone().child(el);
         });
@@ -133,37 +136,47 @@ pub fn view(ui: &Ui, ctx: &Ctx, path: &str) -> El {
 }
 
 fn load(ctx: &Ctx, path: &str, shown: Signal<Shown>, source: Signal<Option<BrowseSource>>) {
-    let was_cached = cached(path).is_some();
+    let was_cached = CACHE.with(|cache| cache.borrow().iter().any(|page| page.path == path));
     let name = heading(path);
     let ticket = ctx.activity.begin(Owner::Page, describe_browse(&name, if was_cached { BrowseMode::Refresh } else { BrowseMode::Open }), if was_cached { 400 } else { 0 });
+    let at = ctx.router.route_untracked();
+    let generation = SEARCH_SEQ.with(std::cell::Cell::get);
+    let current = move |ctx: &Ctx| ctx.router.route_untracked() == at && SEARCH_SEQ.with(std::cell::Cell::get) == generation;
+    let still_here = current.clone();
     let start = move |c: &Ctx, p: String| {
+        if !still_here(c) {
+            c.activity.end(ticket);
+            return;
+        }
+        let active = still_here.clone();
+        let ticket = Rc::new(std::cell::Cell::new(ticket));
+        let status_ticket = ticket.clone();
         let c2 = c.clone();
         let open = Rc::new(std::cell::Cell::new(true));
         // Kodi down: say it is being started (main.ts `noteKodi`).
         let (c3, o2, n2) = (c.clone(), open.clone(), heading(&p));
         c.api.run(api::status(), &Cancel::new(), move |out| {
             if let Ok(s) = out {
-                if o2.get() && s.state != portal_api::EngineState::Running {
+                if active(&c3) && o2.get() && s.state != portal_api::EngineState::Running {
                     let t = c3.activity.begin(Owner::Page, describe_browse(&n2, BrowseMode::Starting), 0);
-                    let _ = t;
+                    status_ticket.set(t);
                 }
             }
         });
         c.api.run(api::browse(&p), &Cancel::new(), move |out| {
             open.set(false);
-            c2.activity.end(ticket);
-            c2.activity.end_page();
+            c2.activity.end(ticket.get());
             // A search started meanwhile owns the page; this folder's answer only refreshes the cache.
-            let searching = shown.get_untracked().is_ok_and(|s| matches!(s, Shown::Results(..)));
+            let current = still_here(&c2);
             match out {
                 Ok(page) => {
                     cache(&page);
-                    if !searching {
+                    if current {
                         shown.set(Shown::Folder(page));
                         c2.activity.notice("");
                     }
                 }
-                Err(e) if !searching => {
+                Err(e) if current => {
                     if was_cached {
                         c2.activity.notice(shown_detail(&e));
                     } else {
@@ -177,6 +190,10 @@ fn load(ctx: &Ctx, path: &str, shown: Signal<Shown>, source: Signal<Option<Brows
     if SOURCE.with(|s| s.borrow().is_none()) {
         let (c, p) = (ctx.clone(), path.to_owned());
         ctx.api.run(api::source(), &Cancel::new(), move |out| {
+            if !current(&c) {
+                c.activity.end(ticket);
+                return;
+            }
             if let Some(s) = out.ok().as_ref().and_then(BrowseSource::of) {
                 SOURCE.with(|x| *x.borrow_mut() = Some(s.clone()));
                 source.set(Some(s));
@@ -189,7 +206,7 @@ fn load(ctx: &Ctx, path: &str, shown: Signal<Shown>, source: Signal<Option<Brows
 }
 
 /// The search form (`form.search`): the field, Search, and Clear while results show.
-fn search_form(ui: &Ui, ctx: &Ctx, folder: &str, query: Option<&str>, shown: Signal<Shown>) -> El {
+fn search_form(ui: &Ui, ctx: &Ctx, folder: &str, query: Option<&str>, shown: Signal<Shown>, source: Signal<Option<BrowseSource>>) -> El {
     let field = w::text_input(ui, "Search this add-on")
         .placeholder("Search this add-on")
         .purpose(remedy_ui::view::InputPurpose::Search)
@@ -224,8 +241,15 @@ fn search_form(ui: &Ui, ctx: &Ctx, folder: &str, query: Option<&str>, shown: Sig
     if query.is_some() {
         let (c, p) = (ctx.clone(), folder.to_owned());
         form = form.child(crate::widgets::button(ui, "Clear", move || {
-            shown.set(cached(&p).map_or(Shown::Nothing, Shown::Folder));
-            c.router.replace(&Page::Browse(p.clone()).path());
+            advance_search();
+            c.activity.end_page();
+            c.activity.notice("");
+            if let Some(page) = cached(&p) {
+                shown.set(Shown::Folder(page));
+            } else {
+                shown.set(Shown::Nothing);
+                load(&c, &p, shown, source);
+            }
         }));
     }
     form
@@ -233,6 +257,13 @@ fn search_form(ui: &Ui, ctx: &Ctx, folder: &str, query: Option<&str>, shown: Sig
 
 thread_local! {
     static SEARCH_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn advance_search() -> u64 {
+    SEARCH_SEQ.with(|seq| {
+        seq.set(seq.get().wrapping_add(1));
+        seq.get()
+    })
 }
 
 fn run_search(ctx: &Ctx, query: &str, shown: Signal<Shown>, field: &remedy_ui::view::TextField) {
@@ -244,15 +275,13 @@ fn run_search(ctx: &Ctx, query: &str, shown: Signal<Shown>, field: &remedy_ui::v
         return;
     }
     // A newer search on the same page wins, whichever answers first.
-    let mine = SEARCH_SEQ.with(|s| {
-        s.set(s.get() + 1);
-        s.get()
-    });
+    let mine = advance_search();
+    let at = ctx.router.route_untracked();
     let ticket = ctx.activity.begin(Owner::Page, describe_search(&q, false), 0);
     let c = ctx.clone();
     ctx.api.run(api::search(&q), &Cancel::new(), move |out| {
         c.activity.end(ticket);
-        if SEARCH_SEQ.with(std::cell::Cell::get) != mine {
+        if c.router.route_untracked() != at || SEARCH_SEQ.with(std::cell::Cell::get) != mine {
             return;
         }
         match out {
@@ -265,16 +294,15 @@ fn run_search(ctx: &Ctx, query: &str, shown: Signal<Shown>, field: &remedy_ui::v
     });
 }
 
-fn paint(ui: &Ui, ctx: &Ctx, page: &BrowsePage, query: Option<String>, shown: Signal<Shown>, source: Option<BrowseSource>) -> El {
-    let phone = ctx.width.get_untracked().unwrap_or(1280.0) <= 720.0;
+fn paint(ui: &Ui, ctx: &Ctx, folder: &str, page: &BrowsePage, query: Option<String>, shown: Signal<Shown>, source: Signal<Option<BrowseSource>>) -> El {
     if query.is_none() {
         if let Some(target) = crate::widgets::play::source_pick(&page.path) {
             return sources(ui, ctx, page, target);
         }
     }
-    let form = search_form(ui, ctx, &page.path, query.as_deref(), shown);
+    let form = search_form(ui, ctx, folder, query.as_deref(), shown, source);
     if query.is_none() {
-        if let Some(el) = show::folder_view(ui, ctx, page, &heading(&page.path), source.clone(), form.clone()) {
+        if let Some(el) = show::folder_view(ui, ctx, page, &heading(&page.path), source.get_untracked().ok().flatten(), form.clone()) {
             return el;
         }
     }
@@ -316,7 +344,7 @@ fn paint(ui: &Ui, ctx: &Ctx, page: &BrowsePage, query: Option<String>, shown: Si
             open_media_info(&u2, &c2, m, el, Some((label, run)));
         });
         let cards = page.items.iter().map(|i| browse_card::card(ui, ctx, &page.path, i, None, open.clone(), info.clone())).collect();
-        browse_card::grid(ui, cards, phone)
+        browse_card::grid(ui, cards, ctx.narrow)
     };
     w::column(ui).fill_width().child(head).child(form).child(items)
 }

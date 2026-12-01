@@ -41,8 +41,11 @@ pub struct Ctx {
     pub activity: widgets::activity::Activity,
     /// The window's width in CSS px, for the 720 px and 1600 px layouts.
     pub width: Signal<f32>,
+    /// Changes only when the window crosses the phone layout breakpoint.
+    pub narrow: Signal<bool>,
     /// `GET /api/update` as last read (the header's pill; Settings' Updates card).
     pub update: Signal<Option<portal_api::UpdateInfo>>,
+    pub(crate) watching_update: std::rc::Rc<std::cell::Cell<bool>>,
     /// The page's window (the player's full screen).
     pub window: Window,
     /// The window's height in CSS px.

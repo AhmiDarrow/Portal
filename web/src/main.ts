@@ -310,7 +310,12 @@ function resumeOf(value: number | null | undefined): number | undefined {
 }
 
 function paintError(err: unknown): void {
-  main!.innerHTML = `<p class="error">${esc(detail(err))}</p>`;
+  main!.innerHTML = `<p class="error">${esc(detail(err))}</p><button type="button">Try again</button>`;
+  const retry = main!.querySelector("button")!;
+  retry.addEventListener("click", () => {
+    retry.disabled = true;
+    void render();
+  }, { once: true });
 }
 
 async function refreshChip(): Promise<void> {
@@ -3048,7 +3053,6 @@ function paintServer(status: Status, message: string): void {
       ${facts}
       ${error ? `<p class="error">${esc(error)}</p>` : ""}
       <div class="row">
-        <button type="button" data-act="${act(() => void serverCall("window", status))}">${status.window_visible ? "Hide Kodi window" : "Show Kodi window"}</button>
         <button type="button" data-act="${act(() => void serverCall("restart", status))}">Restart Kodi engine</button>
         <button type="button" data-act="${act(() => void serverCall("quit", status))}">Close Kodi engine</button>
       </div>
@@ -3734,16 +3738,16 @@ async function pollUpdate(started: number): Promise<void> {
 
 let serverBusy = false;
 
-async function serverCall(action: "window" | "restart" | "quit", status: Status): Promise<void> {
+async function serverCall(action: "restart" | "quit", status: Status): Promise<void> {
   // One engine action at a time; a second click while Kodi restarts would start another.
   if (serverBusy) return;
   if (action === "quit" && !window.confirm("Close the Kodi engine? Anything playing stops.")) return;
   serverBusy = true;
-  const ticket = action === "window" ? 0 : showPage(describeServer(action));
+  const ticket = showPage(describeServer(action));
   const token = renderToken;
   try {
     const next =
-      action === "window" ? await api.window(!status.window_visible) : action === "restart" ? await api.restart() : await api.quit();
+      action === "restart" ? await api.restart() : await api.quit();
     void refreshChip();
     if (token !== renderToken) return;
     keepFocus(main!, () => paintServer(next, ""));

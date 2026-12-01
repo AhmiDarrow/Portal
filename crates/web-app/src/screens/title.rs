@@ -42,7 +42,7 @@ pub fn view(ui: &Ui, ctx: &Ctx, id: &str) -> El {
     let (r2, u, c) = (root.clone(), ui.clone(), ctx.clone());
     root.bind(move || {
         let t = title.get();
-        let phone = c.width.get() <= 720.0;
+        let phone = c.narrow.get();
         untrack(|| {
             r2.clear();
             let el = match t {
