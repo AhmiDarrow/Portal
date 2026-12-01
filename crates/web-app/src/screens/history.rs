@@ -205,7 +205,7 @@ fn thumb(ui: &Ui, art: Option<&str>, name: &str) -> El {
     };
     let inner = match art_url(art) {
         None => tile(),
-        Some(url) => image_ext(ui, Source::Url(url), "", Fit::Cover, ImageOptions::new().placeholder(ui.el("p_art_wait")).fallback(tile)).layout(|l| {
+        Some(url) => image_ext(ui, Source::Url(url), "", Fit::Cover, ImageOptions::new().lazy(240.0).placeholder(ui.el("p_art_wait")).fallback(tile)).layout(|l| {
             l.width = Length::Percent(1.0);
             l.height = Length::Percent(1.0);
         }),
