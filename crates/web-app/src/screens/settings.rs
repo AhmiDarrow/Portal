@@ -1526,18 +1526,27 @@ fn engine_card(ui: &Ui, ctx: &Ctx, s: State) -> El {
         )
 }
 
+/// How long the page waits for a restart or a close of the Kodi engine. The server
+/// answers within 140 s (`ENGINE_ACTION_SERVER_LIMIT` in portal's main.rs).
+const ENGINE_ACTION_LIMIT: std::time::Duration = std::time::Duration::from_secs(150);
+
 /// main.ts `serverCall`: one engine action at a time; a restart or quit shows in the
 /// activity panel.
 fn engine_call(ctx: &Ctx, s: State, action: ServerAction) {
     let st = s.status;
     if st.busy_now() {
+        // Say so: a click that does nothing looks like a frozen page.
+        st.error.set("The Kodi engine is still restarting. This can take up to two minutes.".into());
         return;
     }
     st.busy.set(true);
+    st.error.set(String::new());
     let ticket = ctx.activity.begin(Owner::Page, describe_server(action), 0);
+    // The server gives up on a restart or a close within ENGINE_ACTION_SERVER_LIMIT; the
+    // page waits a little longer, so the buttons always come back.
     let call = match action {
-        ServerAction::Restart => api::engine_restart().no_timeout(),
-        ServerAction::Quit => api::engine_quit().no_timeout(),
+        ServerAction::Restart => api::engine_restart().within(ENGINE_ACTION_LIMIT),
+        ServerAction::Quit => api::engine_quit().within(ENGINE_ACTION_LIMIT),
     };
     let c = ctx.clone();
     ctx.api.run(call, &Cancel::new(), move |out: Result<Status, ApiError>| {

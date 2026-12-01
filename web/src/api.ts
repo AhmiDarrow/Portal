@@ -469,6 +469,9 @@ function jsonInit(method: string, value?: unknown): RequestInit {
   };
 }
 
+/** How long the page waits for a Kodi engine restart or close (the server gives up at 140 s). */
+const ENGINE_ACTION_MS = 150_000;
+
 export const api = {
   status: () => send<Status>("/api/status"),
   update: () => send<UpdateInfo>("/api/update"),
@@ -605,8 +608,9 @@ export const api = {
     send<InstallResult>("/api/addons/" + encodeURIComponent(id) + "/update", jsonInit("POST")),
   removeAddon: (id: string) =>
     send<RemoveResult>("/api/addons/" + encodeURIComponent(id), jsonInit("DELETE")),
-  restart: () => send<Status>("/api/engine/restart", jsonInit("POST")),
-  quit: () => send<Status>("/api/engine/quit", jsonInit("POST")),
+  /** The server answers within 140 s; the page waits a little longer, so its button always comes back. */
+  restart: () => send<Status>("/api/engine/restart", { ...jsonInit("POST"), signal: AbortSignal.timeout(ENGINE_ACTION_MS) }),
+  quit: () => send<Status>("/api/engine/quit", { ...jsonInit("POST"), signal: AbortSignal.timeout(ENGINE_ACTION_MS) }),
   castInfo: () => send<CastInfo>("/api/cast"),
   setCastLan: (lan: boolean) => send<CastInfo>("/api/cast", jsonInit("PUT", { lan })),
   app: () => send<AppInfo>("/api/app"),

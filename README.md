@@ -91,6 +91,7 @@ Casting only works if TVs on your network can reach Portal, so by default Portal
 | `%LOCALAPPDATA%\Portal\packs.json` | the whole-season file chosen for a show, so the next episode plays from the same one |
 | `%LOCALAPPDATA%\Portal\devices.json` | the devices you paired, each with a hash of its key (never the key itself) |
 | `%LOCALAPPDATA%\Portal\engine.json` | which Kodi process Portal started, so it only ever closes that one |
+| `%LOCALAPPDATA%\Portal\engine-resume` | present while Portal is stopped after it closed a Kodi that was running; the next Portal starts Kodi again and removes it |
 | `%LOCALAPPDATA%\Portal\metadata.json` | the online lookup setting, and your TMDB key if you added one, encrypted for your Windows account |
 | `%LOCALAPPDATA%\Portal\metadata-cache.json` | info looked up online, kept for up to 7 days |
 | `%LOCALAPPDATA%\Portal\subtitles.json` | your subtitle languages, and your OpenSubtitles key and sign-in and your SubDL and SubSource keys if you added them, encrypted for your Windows account |
@@ -98,7 +99,7 @@ Casting only works if TVs on your network can reach Portal, so by default Portal
 | `%LOCALAPPDATA%\Portal\hls` | the stream cache: video Portal is converting for playback, and the copy it makes for a TV while casting. Cleared each time Portal starts; can reach several GB while playing |
 | `%LOCALAPPDATA%\Portal\updates` | installers downloaded by **Install update** |
 | `%LOCALAPPDATA%\Portal\staging` | add-ons unpacked here before they are copied into Kodi |
-| `%LOCALAPPDATA%\Portal\logs\portal.log` | the log of the current run (`portal.previous.log` is the one before) |
+| `%LOCALAPPDATA%\Portal\logs\portal.log` | the log of the current run (`portal.previous.log` is the one before, `portal.previous.2.log` and `portal.previous.3.log` the two before that) |
 | `%LOCALAPPDATA%\Portal\backups` | a copy of your library and settings, taken the first time a new version starts (the last 3 are kept, plus the newest one at least a week old) |
 | `%APPDATA%\Kodi` | Kodi's own profile. Portal reads it but never installs itself into it. Accounts you sign in to through an add-on are saved here, in that add-on's own settings |
 
@@ -175,7 +176,7 @@ For work on the page, `npm run dev` in `web/` serves the dashboard with hot relo
 To build the RemedyUI dashboard, place the `RemedyUI` checkout next to Portal, install
 the Rust `wasm32-unknown-unknown` target and the `wasm-bindgen-cli` version in
 `Cargo.lock`, then run `./tools/build-web-app.ps1 -ReleaseDashboard` from PowerShell.
-Use [RemedyUI commit `0e92f3b17764`](https://github.com/AhmiDarrow/RemedyUI/commit/0e92f3b177648414bf98da40c26664962bdd1d4d) for Portal 1.0.10.
+Use [RemedyUI commit `0e92f3b17764`](https://github.com/AhmiDarrow/RemedyUI/commit/0e92f3b177648414bf98da40c26664962bdd1d4d) for Portal 1.0.11.
 Start the service and open `http://localhost:8490/`. With both bundles installed, Portal
 opens the RemedyUI dashboard on browsers that support Wasm SIMD. The classic dashboard at
 `/legacy/` also serves the TV-browser receiver, and existing `/#/cast` links reach it.

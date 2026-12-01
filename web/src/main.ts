@@ -253,6 +253,8 @@ function sweepActs(): void {
 function detail(err: unknown): string {
   // fetch rejects with a TypeError when Portal cannot be reached; its own text is "Failed to fetch".
   if (err instanceof TypeError) return "Portal is not answering.";
+  // An AbortSignal.timeout() that ran out.
+  if (err instanceof DOMException && err.name === "TimeoutError") return "Portal did not answer in time. Try again.";
   if (err instanceof Error && err.message.trim()) return err.message;
   return "Portal could not load this page.";
 }
@@ -3740,7 +3742,11 @@ let serverBusy = false;
 
 async function serverCall(action: "restart" | "quit", status: Status): Promise<void> {
   // One engine action at a time; a second click while Kodi restarts would start another.
-  if (serverBusy) return;
+  // Say so: a click that does nothing looks like a frozen page.
+  if (serverBusy) {
+    keepFocus(main!, () => paintServer(status, "The Kodi engine is still restarting. This can take up to two minutes."));
+    return;
+  }
   if (action === "quit" && !window.confirm("Close the Kodi engine? Anything playing stops.")) return;
   serverBusy = true;
   const ticket = showPage(describeServer(action));

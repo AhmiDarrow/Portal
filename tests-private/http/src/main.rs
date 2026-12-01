@@ -439,3 +439,25 @@ fn request_trace_leaves_pairing_tickets_out() {
     assert!(log.contains("/api/pair/status"));
     assert!(!log.contains("ticket") && !log.contains("fixture-secret"));
 }
+
+#[tokio::test]
+async fn localhost_also_listens_on_ipv6_loopback() {
+    let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = v4.local_addr().unwrap().port();
+    let Some(v6) = loopback_v6_listener(&format!("127.0.0.1:{port}")).await else {
+        // This machine has IPv6 turned off; there is nothing to listen on.
+        return;
+    };
+    let addr = v6.local_addr().unwrap();
+    assert_eq!(addr.ip(), std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+    assert_eq!(addr.port(), port);
+    let all = loopback_v6_listener("0.0.0.0:0").await;
+    assert!(all.is_none_or(|l| l.local_addr().unwrap().ip().is_loopback()));
+}
+
+#[tokio::test]
+async fn no_ipv6_listener_for_a_lan_address_or_an_ipv6_bind() {
+    assert!(loopback_v6_listener("192.168.0.46:8490").await.is_none());
+    assert!(loopback_v6_listener("[::1]:8490").await.is_none());
+    assert!(loopback_v6_listener("not an address").await.is_none());
+}

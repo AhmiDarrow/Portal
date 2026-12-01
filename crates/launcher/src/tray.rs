@@ -121,6 +121,12 @@ impl Tray {
         self.0.shown_rev.update(|r| *r += 1);
     }
 
+    /// What the icon shows: its tooltip and menu.
+    fn shown(&self) -> (String, Vec<Entry>) {
+        let model = self.0.model.borrow();
+        (model.tooltip(), model.menu())
+    }
+
     /// What the tray shows now: the model's tooltip and menu, until Portal quits.
     fn icon_now(&self) -> Option<TrayIcon> {
         self.0.shown_rev.get();
@@ -387,8 +393,13 @@ impl Tray {
         match event {
             Event::Health(health) => {
                 self.0.health_pending.set(false);
+                let before = self.shown();
                 let reactions = self.0.model.borrow_mut().on_health(health, Instant::now());
-                self.changed();
+                // A health check every 5 s that changes nothing must not rebuild and
+                // re-send the tray icon, its picture and its menu to the shell.
+                if self.shown() != before {
+                    self.changed();
+                }
                 for reaction in reactions {
                     self.react(reaction);
                 }

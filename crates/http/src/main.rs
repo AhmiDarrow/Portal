@@ -524,6 +524,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .layer(axum::middleware::from_fn(guard::same_site));
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
+    // Windows tries `localhost` as ::1 first and waits about two seconds for a
+    // refused connection before it tries 127.0.0.1, on every request. Listening
+    // on ::1 as well keeps http://localhost:8490 as quick as 127.0.0.1.
+    let loopback6 = loopback_v6_listener(&bind).await;
     // This process owns the port, so no other Portal is serving segments.
     // Play jobs do not survive a restart; earlier output is only disk use.
     clear_dir(&portal_dir.join("hls"));
@@ -538,6 +542,24 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     spawn_test_freeze();
     update::spawn_automatic(state.clone());
     spawn_stray_watch(state.clone());
+    spawn_engine_resume(state.clone(), portal_dir.join(ENGINE_RESUME));
+    if let Some(listener6) = loopback6 {
+        let app6 = app.clone();
+        let mut asked6 = state.0.stopping.subscribe();
+        tokio::spawn(async move {
+            let served = axum::serve(
+                listener6,
+                app6.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = asked6.wait_for(|stopping| *stopping).await;
+            })
+            .await;
+            if let Err(err) = served {
+                tracing::warn!(error = %err, "The [::1] listener stopped");
+            }
+        });
+    }
 
     let stop = state.clone();
     let mut asked = state.0.stopping.subscribe();
@@ -567,9 +589,69 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     cast::stop_helper();
+    // A Kodi this process started and that was running comes back with the
+    // next Portal, so a server restart does not leave the engine stopped until
+    // something asks for it.
+    let before = state.0.supervisor.status().await;
+    let resume = before.state == portal_api::EngineState::Running && before.started_by_us;
     // Only a Kodi this process started is quit; an attached one is left alone.
     let _ = tokio::time::timeout(Duration::from_secs(10), state.0.supervisor.quit()).await;
+    let marker = portal_dir.join(ENGINE_RESUME);
+    if resume {
+        let _ = std::fs::write(&marker, b"Kodi was running when Portal stopped.\n");
+    } else {
+        let _ = std::fs::remove_file(&marker);
+    }
     Ok(())
+}
+
+/// Present when the last Portal stopped while its Kodi ran.
+const ENGINE_RESUME: &str = "engine-resume";
+
+/// Starts Kodi again shortly after launch when the last Portal stopped while
+/// its Kodi was running. The marker is removed first, so a Kodi that cannot
+/// start is not retried on every launch.
+fn spawn_engine_resume(state: AppState, marker: std::path::PathBuf) {
+    if std::fs::remove_file(&marker).is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        match state.0.supervisor.ensure().await {
+            Ok(status) => tracing::info!(
+                pid = status.pid,
+                "Started the Kodi engine again: it was running when Portal last stopped"
+            ),
+            Err(err) => tracing::warn!(
+                error = %err.public_message(),
+                "Could not start the Kodi engine again after Portal restarted"
+            ),
+        }
+    });
+}
+
+/// A second listener on [::1] beside a loopback or all-addresses IPv4 one.
+/// None when the bind is another address or IPv6 is off on this PC.
+async fn loopback_v6_listener(bind: &str) -> Option<tokio::net::TcpListener> {
+    let addr: SocketAddr = bind.parse().ok()?;
+    let ip = match addr {
+        SocketAddr::V4(v4) => *v4.ip(),
+        SocketAddr::V6(_) => return None,
+    };
+    if !(ip.is_loopback() || ip.is_unspecified()) {
+        return None;
+    }
+    let six = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()));
+    match tokio::net::TcpListener::bind(six).await {
+        Ok(listener) => {
+            tracing::info!("Portal also listening on http://{six}");
+            Some(listener)
+        }
+        Err(err) => {
+            tracing::info!(error = %err, "Not listening on [::1]");
+            None
+        }
+    }
 }
 
 fn clear_dir(dir: &std::path::Path) {
@@ -714,26 +796,41 @@ async fn status(State(state): State<AppState>) -> Json<Status> {
     Json(state.0.supervisor.status().await)
 }
 
+/// The longest a restart or a close of the Kodi engine may take before the
+/// page is told so. A close waits up to 30 s for Kodi, a start up to 30 s for
+/// its port, and either may first wait for an engine action already under way.
+/// The dashboards wait a little longer than this (`ENGINE_ACTION_LIMIT`).
+const ENGINE_ACTION_SERVER_LIMIT: Duration = Duration::from_secs(140);
+
 async fn engine_restart(State(state): State<AppState>) -> Result<Json<Status>, ApiError> {
-    // Kodi is the user's now; a background resolve stops.
-    let _user = early::user_action(&state, true).await;
-    state
-        .0
-        .supervisor
-        .restart()
-        .await
-        .map(Json)
-        .map_err(from_engine)
+    let restart = async {
+        // Kodi is the user's now; a background resolve stops.
+        let _user = early::user_action(&state, true).await;
+        state.0.supervisor.restart().await
+    };
+    match tokio::time::timeout(ENGINE_ACTION_SERVER_LIMIT, restart).await {
+        Ok(result) => result.map(Json).map_err(from_engine),
+        Err(_) => {
+            tracing::warn!(limit_s = ENGINE_ACTION_SERVER_LIMIT.as_secs(), "Restarting the Kodi engine took too long");
+            Err(fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Kodi did not finish restarting in time. Try again, or restart Portal from its tray icon.",
+            ))
+        }
+    }
 }
 
 async fn engine_quit(State(state): State<AppState>) -> Result<Json<Status>, ApiError> {
-    state
-        .0
-        .supervisor
-        .quit()
-        .await
-        .map(Json)
-        .map_err(from_engine)
+    match tokio::time::timeout(ENGINE_ACTION_SERVER_LIMIT, state.0.supervisor.quit()).await {
+        Ok(result) => result.map(Json).map_err(from_engine),
+        Err(_) => {
+            tracing::warn!(limit_s = ENGINE_ACTION_SERVER_LIMIT.as_secs(), "Closing the Kodi engine took too long");
+            Err(fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Kodi did not close in time. Try again, or restart Portal from its tray icon.",
+            ))
+        }
+    }
 }
 
 async fn get_source(State(state): State<AppState>) -> Json<Source> {

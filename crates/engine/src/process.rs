@@ -31,6 +31,9 @@ const QUIT_WAIT: Duration = Duration::from_secs(30);
 const RPC_LIMIT: Duration = Duration::from_secs(5);
 /// Status must answer while a plugin GetDirectory may be blocking Kodi.
 const STATUS_RPC: Duration = Duration::from_millis(900);
+/// An engine action that waits or runs longer than this is logged, so a page
+/// that looks frozen leaves a trace in portal.log.
+const SLOW_ENGINE_OP: Duration = Duration::from_secs(5);
 const IMAGE_CACHE_CAP: usize = 64;
 const IMAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -343,8 +346,22 @@ impl Supervisor {
     }
 
     pub async fn ensure(&self) -> Result<Status, EngineError> {
+        let asked = Instant::now();
         let _op = self.op.lock().await;
-        self.ensure_locked().await
+        let waited = asked.elapsed();
+        if waited >= SLOW_ENGINE_OP {
+            tracing::warn!(waited_ms = waited.as_millis() as u64, "Waited for another engine action before using Kodi");
+        }
+        let result = self.ensure_locked().await;
+        let took = asked.elapsed();
+        if let Err(err) = &result {
+            if engine_error_worth_logging(&err.to_string()) {
+                tracing::warn!(error = %err, took_ms = took.as_millis() as u64, "Could not reach the Kodi engine");
+            }
+        } else if took >= SLOW_ENGINE_OP {
+            tracing::info!(took_ms = took.as_millis() as u64, "Reaching the Kodi engine was slow");
+        }
+        result
     }
 
     /// Run one settings `RunPlugin(...)` on this machine's Kodi.
@@ -355,8 +372,35 @@ impl Supervisor {
     }
 
     pub async fn restart(&self) -> Result<Status, EngineError> {
+        let asked = Instant::now();
         let _op = self.op.lock().await;
+        let waited_ms = asked.elapsed().as_millis() as u64;
         let status = self.status_locked().await;
+        tracing::info!(
+            state = ?status.state,
+            pid = status.pid,
+            started_by_us = status.started_by_us,
+            waited_ms,
+            "Restarting the Kodi engine"
+        );
+        let result = self.restart_locked(status).await;
+        match &result {
+            Ok(next) => tracing::info!(
+                state = ?next.state,
+                pid = next.pid,
+                took_ms = asked.elapsed().as_millis() as u64,
+                "Kodi engine restarted"
+            ),
+            Err(err) => tracing::warn!(
+                error = %err,
+                took_ms = asked.elapsed().as_millis() as u64,
+                "Kodi engine restart failed"
+            ),
+        }
+        result
+    }
+
+    async fn restart_locked(&self, status: Status) -> Result<Status, EngineError> {
         match restart_plan(status.state, status.started_by_us) {
             RestartChoice::Ensure => {
                 // Restart is someone asking for Kodi. A Kodi this process did
@@ -537,7 +581,11 @@ impl Supervisor {
         let pids = kodi_pids();
         let owned = load_owned(&self.config.state_path);
         let (pid, started_by_us) = attach_decision(&pids, owned);
-        let open = self.port_open().await;
+        // A live status connection already shows the port is open. Opening a
+        // fresh TCP connection on every poll made Kodi log a connect and a
+        // disconnect about every two seconds, all day (6 MB of kodi.log).
+        // The reader drops `connected` as soon as Kodi closes the socket.
+        let open = (pid.is_some() && self.status_client.connected().await) || self.port_open().await;
         if !open {
             if self.saw_running.load(Ordering::SeqCst) && pid.is_none() {
                 self.saw_running.store(false, Ordering::SeqCst);
@@ -641,8 +689,10 @@ impl Supervisor {
                 return Err(EngineError::Unavailable(LIST_UNREADABLE));
             };
             let Some(pid) = stuck_owned(&pids, owned) else {
+                tracing::warn!(pids = ?pids, "A Kodi is running but its JSON-RPC port stayed closed");
                 return Err(EngineError::Unavailable("Kodi is starting."));
             };
+            tracing::warn!(pid, "Replacing the Kodi engine: its JSON-RPC port never opened");
             // Blocks for up to 3 seconds while Kodi exits.
             let _ = tokio::task::spawn_blocking(move || terminate_owned(pid)).await;
             sleep(Duration::from_millis(300)).await;
@@ -689,10 +739,14 @@ impl Supervisor {
             }
         };
         save_owned(&self.config.state_path, Some(pid))?;
+        let begun = Instant::now();
+        tracing::info!(pid, "Started the Kodi engine");
         if !self.wait_port(PORT_WAIT).await {
+            tracing::warn!(pid, waited_s = PORT_WAIT.as_secs(), "Kodi did not open its JSON-RPC port");
             return Err(EngineError::Message("Kodi did not open its port.".into()));
         }
         self.connect_all().await?;
+        tracing::info!(pid, took_ms = begun.elapsed().as_millis() as u64, "The Kodi engine is ready");
         Ok(self.status_locked().await)
     }
 
@@ -724,6 +778,7 @@ impl Supervisor {
         let Some(pid) = status.pid else {
             return Err(EngineError::ForeignQuit);
         };
+        let begun = Instant::now();
         if self.port_open().await {
             let _ = self.browse_client.connect().await;
             let _ = self
@@ -736,11 +791,13 @@ impl Supervisor {
             if !kodi_pids().contains(&pid) {
                 let _ = save_owned(&self.config.state_path, None);
                 self.saw_running.store(false, Ordering::SeqCst);
+                tracing::info!(pid, took_ms = begun.elapsed().as_millis() as u64, "The Kodi engine closed");
                 return Ok(());
             }
             sleep(Duration::from_millis(200)).await;
         }
         let pids = kodi_pids();
+        tracing::warn!(pid, waited_s = QUIT_WAIT.as_secs(), "Kodi did not close when asked; ending it");
         if pids.len() == 1 && pids[0] == pid {
             // Blocks for up to 3 seconds while Kodi exits.
             let _ = tokio::task::spawn_blocking(move || terminate_owned(pid)).await;
@@ -796,6 +853,21 @@ impl Supervisor {
     pub fn guisettings_path(&self) -> PathBuf {
         self.config.profile.join("userdata").join("guisettings.xml")
     }
+}
+
+/// The same engine error, polled every second or two by a prompt or a page,
+/// is logged once a minute, not on every poll.
+fn engine_error_worth_logging(message: &str) -> bool {
+    static LAST: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|err| err.into_inner());
+    let now = std::time::Instant::now();
+    let repeat = last.as_ref().is_some_and(|(text, at)| {
+        text == message && now.saturating_duration_since(*at) < Duration::from_secs(60)
+    });
+    if !repeat {
+        *last = Some((message.to_string(), now));
+    }
+    !repeat
 }
 
 /// The only running Kodi, when it is the one this process started.

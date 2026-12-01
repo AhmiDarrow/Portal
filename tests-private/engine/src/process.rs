@@ -507,3 +507,12 @@ fn kodi_starts_hidden() {
     assert!(alive, "Kodi exited during startup");
     assert!(!visible, "Kodi appeared on the user desktop");
 }
+
+#[test]
+fn a_polled_engine_error_is_logged_once_a_minute() {
+    let text = "test-only: Kodi is starting (logging rate test)";
+    assert!(engine_error_worth_logging(text));
+    assert!(!engine_error_worth_logging(text));
+    assert!(engine_error_worth_logging("test-only: another error"));
+    assert!(engine_error_worth_logging(text));
+}

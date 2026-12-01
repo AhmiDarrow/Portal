@@ -48,6 +48,13 @@ impl<T> Call<T> {
         self
     }
 
+    /// Gives up after `limit`: for a call the server bounds itself, so a lost
+    /// answer cannot leave the page waiting (and its button latched) forever.
+    pub fn within(mut self, limit: std::time::Duration) -> Self {
+        self.req = self.req.timeout(limit);
+        self
+    }
+
     /// The request as it will be sent.
     pub fn request(&self) -> &Request {
         &self.req

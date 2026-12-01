@@ -758,12 +758,16 @@ fn log_path() -> PathBuf {
     log_dir().join("portal.log")
 }
 
-/// The previous run's log is kept as `portal.previous.log`.
+/// The previous run's log is kept as `portal.previous.log`, and the two before
+/// it as `portal.previous.2.log` and `portal.previous.3.log`: restarting a
+/// server that misbehaved, sometimes twice, no longer erases what it logged.
 fn open_log() -> Option<File> {
     let dir = log_dir();
     fs::create_dir_all(&dir).ok()?;
     let current = dir.join("portal.log");
     if current.is_file() {
+        let _ = fs::rename(dir.join("portal.previous.2.log"), dir.join("portal.previous.3.log"));
+        let _ = fs::rename(dir.join("portal.previous.log"), dir.join("portal.previous.2.log"));
         let _ = fs::rename(&current, dir.join("portal.previous.log"));
     }
     File::create(current).ok()
