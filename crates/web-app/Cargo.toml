@@ -33,4 +33,8 @@ remedy-ui-fonts = { path = "../../../RemedyUI/crates/remedy-ui-fonts", features 
 # `repaint`'s watch on the window (the canvas losing its picture).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2.130"
-web-sys = { version = "0.3.107", features = ["Window", "Location", "Document", "Event", "EventTarget"] }
+web-sys = { version = "0.3.107", features = ["Window", "Location", "Document", "Event", "EventTarget", "console"] }
+
+[dev-dependencies]
+# The in-memory host (`remedy_ui::testing`) for tests that run widgets natively.
+remedy-ui = { path = "../../../RemedyUI/crates/remedy-ui", features = ["headless"] }

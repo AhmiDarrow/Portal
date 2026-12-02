@@ -12,6 +12,7 @@
 pub mod api;
 pub mod fonts;
 pub mod pages;
+pub mod panic_log;
 pub mod prefs;
 pub mod repaint;
 pub mod screens;
@@ -87,6 +88,7 @@ pub fn config() -> AppConfig {
 
 /// Starts the app (in a page: returns at once and the browser drives it).
 pub fn start() {
+    panic_log::install();
     let config = config();
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     // Browser GPU compositing can leave decoded video black. Use the software

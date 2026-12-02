@@ -7,7 +7,7 @@
 use remedy_ui::core::Insets;
 use remedy_ui::image::{image_ext, Fit, ImageOptions, ImageState, Source};
 use remedy_ui::layout::{Align, Justify, Length, Position};
-use remedy_ui::reactive::Signal;
+use remedy_ui::reactive::{Memo, Signal};
 use remedy_ui::style::{BorderEdge, BorderSide, States, StylePatch, StyleSheet};
 use remedy_ui::{El, Ui};
 
@@ -135,14 +135,19 @@ pub fn art(ui: &Ui, art: Option<&str>, name: &str, variant: &'static str) -> El 
             let holder = ui.el("p_art_holder").column().grow(1.0).fill_width();
             let h2 = holder.clone();
             // A square picture shows whole (contain); the others fill the frame (cover).
-            let shown = Signal::new(None::<bool>);
+            //
+            // The picture is built inside this binding, so it belongs to the binding's run:
+            // running again disposes the signals the previous picture draws from. The binding
+            // must therefore run again only when the picture is replaced, never for a frame
+            // change that keeps it (poster to wide): it reads `square`, which notifies only
+            // when it really changes, and every run puts up a new picture. (Reading `frame`
+            // here left a wide picture in the page over disposed signals, and its next paint
+            // panicked, killing the whole dashboard: Portal 1.0.11 in Firefox.)
+            let square = Memo::new(move || frame.get() == Frame::Square);
             holder.bind(move || {
-                let square = frame.get() == Frame::Square;
-                if shown.get_untracked().ok().flatten() != Some(square) {
-                    shown.set(Some(square));
-                    h2.clear();
-                    let _ = h2.clone().child(fitted(if square { Fit::Contain } else { Fit::Cover }));
-                }
+                let square = square.get();
+                h2.clear();
+                let _ = h2.clone().child(fitted(if square { Fit::Contain } else { Fit::Cover }));
             })
         }
     };
