@@ -900,11 +900,13 @@ impl Dock {
                 }
                 JobState::Ready if job.playlist.is_some() => {
                     prompts::hide();
-                    me.set_next(job.next.clone());
                     if let Some(t) = job.title.clone() {
                         me.0.title.set_if_changed(t);
                     }
                     me.attach(&job);
+                    // After attach: `start_next` takes the first queued next off the player's
+                    // queue, which must be the episode now starting, not the one after it.
+                    me.set_next(job.next.clone());
                 }
                 _ => {
                     prompts::hide();
