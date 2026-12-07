@@ -29,6 +29,10 @@ const PORT_WAIT: Duration = Duration::from_secs(30);
 /// can make that slow. Only after this long is it ended by force.
 const QUIT_WAIT: Duration = Duration::from_secs(30);
 const RPC_LIMIT: Duration = Duration::from_secs(5);
+/// A Kodi that answered a ping this recently is not asked again.
+const PING_EVERY: Duration = Duration::from_secs(15);
+/// Unanswered pings in a row (5 s each) before a Kodi we started counts as hung.
+const PING_TRIES: u32 = 3;
 /// Status must answer while a plugin GetDirectory may be blocking Kodi.
 const STATUS_RPC: Duration = Duration::from_millis(900);
 /// An engine action that waits or runs longer than this is logged, so a page
@@ -308,6 +312,8 @@ pub struct Supervisor {
     /// Pid of a Kodi that was already running. Zero when none has been attached.
     foreign_pid: AtomicU32,
     image_state: Mutex<ImageState>,
+    /// When Kodi last answered a ping (`hung_owned`).
+    last_pong: Mutex<Option<Instant>>,
 }
 
 impl Supervisor {
@@ -322,6 +328,7 @@ impl Supervisor {
             saw_running: AtomicBool::new(false),
             foreign_pid: AtomicU32::new(0),
             image_state: Mutex::new(ImageState::new()),
+            last_pong: Mutex::new(None),
         }
     }
 
@@ -671,38 +678,36 @@ impl Supervisor {
             }
         }
         if self.port_open().await {
-            return self.attach_locked().await;
-        }
-        // A snapshot that failed is not an empty machine. Starting then could
-        // open a second Kodi beside one this check simply did not see.
-        let Some(pids) = scan_kodi() else {
-            return Err(EngineError::Unavailable(LIST_UNREADABLE));
-        };
-        if !pids.is_empty() {
-            if self.wait_port(PORT_WAIT).await {
+            // The port stays open on a Kodi that hung: its pages would wait out
+            // every call and show nothing new. One we started is replaced.
+            let Some(pid) = self.hung_owned().await else {
                 return self.attach_locked().await;
-            }
-            // A Kodi we started whose port never opened is stuck, as at a
-            // crash dialog. It is replaced once; anything else is left alone.
-            let owned = load_owned(&self.config.state_path);
+            };
+            tracing::warn!(pid, "Replacing the Kodi engine: it stopped answering");
+            self.end_stuck(pid).await?;
+        } else {
+            // A snapshot that failed is not an empty machine. Starting then could
+            // open a second Kodi beside one this check simply did not see.
             let Some(pids) = scan_kodi() else {
                 return Err(EngineError::Unavailable(LIST_UNREADABLE));
             };
-            let Some(pid) = stuck_owned(&pids, owned) else {
-                tracing::warn!(pids = ?pids, "A Kodi is running but its JSON-RPC port stayed closed");
-                return Err(EngineError::Unavailable("Kodi is starting."));
-            };
-            tracing::warn!(pid, "Replacing the Kodi engine: its JSON-RPC port never opened");
-            // Blocks for up to 3 seconds while Kodi exits.
-            let _ = tokio::task::spawn_blocking(move || terminate_owned(pid)).await;
-            sleep(Duration::from_millis(300)).await;
-            match scan_kodi() {
-                Some(pids) if pids.is_empty() => {}
-                Some(_) => return Err(EngineError::Unavailable("Kodi is not responding.")),
-                None => return Err(EngineError::Unavailable(LIST_UNREADABLE)),
+            if !pids.is_empty() {
+                if self.wait_port(PORT_WAIT).await {
+                    return self.attach_locked().await;
+                }
+                // A Kodi we started whose port never opened is stuck, as at a
+                // crash dialog. It is replaced once; anything else is left alone.
+                let owned = load_owned(&self.config.state_path);
+                let Some(pids) = scan_kodi() else {
+                    return Err(EngineError::Unavailable(LIST_UNREADABLE));
+                };
+                let Some(pid) = stuck_owned(&pids, owned) else {
+                    tracing::warn!(pids = ?pids, "A Kodi is running but its JSON-RPC port stayed closed");
+                    return Err(EngineError::Unavailable("Kodi is starting."));
+                };
+                tracing::warn!(pid, "Replacing the Kodi engine: its JSON-RPC port never opened");
+                self.end_stuck(pid).await?;
             }
-            let _ = save_owned(&self.config.state_path, None);
-            self.saw_running.store(false, Ordering::SeqCst);
         }
         if !spawn_allowed(self.foreign_pid.load(Ordering::SeqCst) != 0) {
             return Err(EngineError::Unavailable("Kodi exited."));
@@ -748,6 +753,46 @@ impl Supervisor {
         self.connect_all().await?;
         tracing::info!(pid, took_ms = begun.elapsed().as_millis() as u64, "The Kodi engine is ready");
         Ok(self.status_locked().await)
+    }
+
+    /// The only running Kodi, when this process started it and it has stopped
+    /// answering `JSONRPC.Ping`: asked on a connection of its own, at most
+    /// every `PING_EVERY`, and `PING_TRIES` times before it counts as hung.
+    /// Kodi answers pings from its own thread, also while an add-on is busy.
+    async fn hung_owned(&self) -> Option<u32> {
+        let recent = |last: &Option<Instant>| last.is_some_and(|at| at.elapsed() < PING_EVERY);
+        if recent(&self.last_pong.lock().unwrap_or_else(|err| err.into_inner())) {
+            return None;
+        }
+        for attempt in 0..PING_TRIES {
+            if attempt > 0 {
+                sleep(Duration::from_secs(1)).await;
+            }
+            if answers_ping(&self.config.host, self.config.port).await {
+                *self.last_pong.lock().unwrap_or_else(|err| err.into_inner()) = Some(Instant::now());
+                return None;
+            }
+        }
+        stuck_owned(&scan_kodi()?, load_owned(&self.config.state_path))
+    }
+
+    /// Ends a stuck Kodi this process started, so a new one can be launched.
+    async fn end_stuck(&self, pid: u32) -> Result<(), EngineError> {
+        // Blocks for up to 3 seconds while Kodi exits.
+        let _ = tokio::task::spawn_blocking(move || terminate_owned(pid)).await;
+        sleep(Duration::from_millis(300)).await;
+        match scan_kodi() {
+            Some(pids) if pids.is_empty() => {}
+            Some(_) => return Err(EngineError::Unavailable("Kodi is not responding.")),
+            None => return Err(EngineError::Unavailable(LIST_UNREADABLE)),
+        }
+        let _ = save_owned(&self.config.state_path, None);
+        self.saw_running.store(false, Ordering::SeqCst);
+        // Calls still waiting on the old Kodi end now, and the next connect is a new one.
+        for client in [&self.browse_client, &self.dialogs_client, &self.player_client, &self.status_client] {
+            client.close().await;
+        }
+        Ok(())
     }
 
     /// Attaches to whatever holds Kodi's port. The first attach checks that it
