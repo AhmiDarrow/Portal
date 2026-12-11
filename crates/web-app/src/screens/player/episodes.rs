@@ -10,7 +10,8 @@ use std::rc::Rc;
 
 use portal_api::{BrowseItem, BrowsePage, Episode, ItemKind, PlayKind, TitleDetail, TitleKind};
 use remedy_ui::a11y::{Action, Role, Semantics};
-use remedy_ui::core::{Color, Insets, Point, Vec2};
+use remedy_ui::core::{Color, Insets, Point, ScrollbarColor, ScrollbarVisibility, ScrollbarWidth, Vec2};
+use remedy_ui::core::tree::ElementId;
 use remedy_ui::input::Key;
 use remedy_ui::layout::{Align, Display, Justify, Length, Position, Track};
 use remedy_ui::paint::Affine;
@@ -451,8 +452,11 @@ fn fill_with(d: &Dock, ticket: u64, show: String, season: Option<u32>, follow: b
     e.listed.update(|l| {
         l.show = show_name.clone();
         l.heading = heading.clone();
+        l.show_id = show.clone();
         l.chips = chips.clone();
         l.selected = selected;
+        l.rows.clear();
+        l.note = "Loading episodes…".into();
     });
     let path = choices.iter().find(|c| Some(c.0) == selected).map(|c| c.1.clone()).filter(|p| !p.is_empty());
     let finish = move |d: &Dock, rows: Vec<Row>, note_text: String| {
@@ -692,30 +696,41 @@ pub fn side(d: &Dock) -> El {
         .gap(5.6)
         .scroll()
         .scroll_x()
+        .fill_width()
         .layout(|l| {
             l.shrink = 0.0;
+            l.min_width = Length::Px(0.0);
             l.max_height = Length::Auto;
         })
         .semantics(Semantics::new(Role::TabList).label("Seasons"));
     let (c2, u2, me) = (chips.clone(), ui.clone(), d.clone());
+    let mut previous = None;
     let chips = chips.bind(move || {
-        let l = listed.get();
+        let state = listed.with(|l| (l.show_id.clone(), l.chips.clone(), l.selected));
         untrack(|| {
-            c2.clear();
-            let _ = c2.clone().hidden(l.chips.len() < 2);
-            if l.chips.len() < 2 {
+            if previous.as_ref() == Some(&state) {
                 return;
             }
-            let n = l.chips.len();
-            for (k, s) in l.chips.iter().copied().enumerate() {
-                let on = l.selected == Some(s);
-                let (me2, show) = (me.clone(), l.show_id.clone());
-                let (me3, show3, all) = (me.clone(), l.show_id.clone(), l.chips.clone());
+            let (show_id, seasons, selected) = &state;
+            let tree = u2.tree();
+            let restore_focus = tree.focused().and_then(|f| tree.parent(f)) == Some(c2.id());
+            c2.clear();
+            let n = seasons.len();
+            let _ = c2.clone().hidden(n < 2);
+            if n < 2 {
+                previous = Some(state);
+                return;
+            }
+            for (k, s) in seasons.iter().copied().enumerate() {
+                let on = *selected == Some(s);
+                let (me2, show) = (me.clone(), show_id.clone());
+                let (me3, show3) = (me.clone(), show_id.clone());
+                let (before, after) = (k.checked_sub(1).map(|i| seasons[i]), seasons.get(k + 1).copied());
                 let chip = u2
                     .el("p_theater_chip")
                     .text(season_label(s))
                     .nowrap()
-                    .focusable(on)
+                    .layout(|l| l.shrink = 0.0)
                     .on_click(move || pick_season(&me2, &show, s))
                     .on_key(move |ev| {
                         // Left and right change season (player.ts `moveTheaterFocus`).
@@ -723,17 +738,29 @@ pub fn side(d: &Dock) -> El {
                             return false;
                         }
                         let to = match ev.key {
-                            Key::ArrowLeft if k > 0 => all[k - 1],
-                            Key::ArrowRight if k + 1 < all.len() => all[k + 1],
+                            Key::ArrowLeft => before,
+                            Key::ArrowRight => after,
                             _ => return false,
                         };
-                        pick_season(&me3, &show3, to);
+                        if let Some(to) = to {
+                            pick_season(&me3, &show3, to);
+                        }
                         true
                     })
                     .semantics(Semantics::new(Role::Tab).label(season_label(s)).selected(on).set_position(k + 1, n).action(Action::Click));
                 chip.state(States::SELECTED, on);
-                let _ = c2.clone().child(chip);
+                let chip = if on {
+                    let selected = chip.clone();
+                    chip.on_resize(move |_| selected.scroll_into_view())
+                } else {
+                    chip.focus_target()
+                };
+                let _ = c2.clone().child(chip.clone());
+                if on && restore_focus {
+                    chip.focus();
+                }
             }
+            previous = Some(state);
         });
     });
     let list = ui
@@ -747,10 +774,11 @@ pub fn side(d: &Dock) -> El {
             l.max_height = Length::Auto;
         });
     let (l2, u3, me) = (list.clone(), ui.clone(), d.clone());
+    let mut row_files = HashMap::new();
     let list = list.bind(move || {
         let l = listed.get();
         let playing = me.inner().target.get();
-        untrack(|| paint_rows(&me, &u3, &l2, &l, playing.as_ref()));
+        untrack(|| paint_rows(&me, &u3, &l2, &l, playing.as_ref(), &mut row_files));
     });
     let aside = ui
         .el("p_theater_episodes")
@@ -809,20 +837,13 @@ pub fn side(d: &Dock) -> El {
 }
 
 /// The rows, or the note (player.ts `paintEpisodeRows`, `markPlayingRow`).
-fn paint_rows(d: &Dock, ui: &Ui, list: &El, l: &Listed, playing: Option<&PlayTarget>) {
-    let focused_file = ui.tree().focused().map(|f| ui.element(f)).and_then(|f| {
-        let mut at = Some(f);
-        while let Some(e) = at {
-            if let Some(file) = e.info().filter(|i| i.widget == "p_theater_play").and_then(|i| i.semantics).and_then(|s| s.description_text().map(str::to_owned)) {
-                return Some(file);
-            }
-            at = e.parent();
-        }
-        None
-    });
+fn paint_rows(d: &Dock, ui: &Ui, list: &El, l: &Listed, playing: Option<&PlayTarget>, row_files: &mut HashMap<ElementId, String>) {
+    let focused_file = ui.tree().focused().and_then(|id| row_files.remove(&id));
+    row_files.clear();
     list.clear();
     if !l.note.is_empty() || l.rows.is_empty() {
-        let _ = list.clone().child(ui.el("p_theater_note").text(if l.note.is_empty() { "No episodes listed for this season.".to_owned() } else { l.note.clone() }));
+        let message = if l.note.is_empty() { "No episodes listed for this season.".to_owned() } else { l.note.clone() };
+        let _ = list.clone().child(ui.el("p_theater_note").text(message.clone()).semantics(Semantics::new(Role::Status).label(message)));
     }
     let file = playing.map(|p| p.file.clone()).unwrap_or_default();
     let (season, episode) = (playing.and_then(|p| p.season), playing.and_then(|p| p.episode));
@@ -835,6 +856,7 @@ fn paint_rows(d: &Dock, ui: &Ui, list: &El, l: &Listed, playing: Option<&PlayTar
     let mut built = Vec::with_capacity(n);
     for (k, r) in l.rows.iter().enumerate() {
         let (row, play) = row_el(d, ui, r, current == Some(k));
+        row_files.insert(play.id(), r.file.clone());
         if current == Some(k) {
             current_el = Some(play.clone());
         }
@@ -933,7 +955,7 @@ fn row_el(d: &Dock, ui: &Ui, r: &Row, is_current: bool) -> (El, El) {
         .child(still)
         .child(text)
         .on_click(move || play_row(&me, &row))
-        .semantics(Semantics::new(Role::Button).label(label).description(r.file.clone()).action(Action::Click));
+        .semantics(Semantics::new(Role::Button).label(label).action(Action::Click));
     let (me, row) = (d.clone(), r.clone());
     let info = crate::widgets::saved::info_button(ui, &episode, "dock", move |opener| {
         let target = row_target(&row, current(&me).as_ref());
@@ -978,7 +1000,16 @@ pub fn rules(s: &mut StyleSheet, k: &Look) {
         States::NONE,
         StylePatch::default().heading(true).weight(400.0).text_size(16.0).line_height(LineHeight::Relative(1.25)).foreground(k.text).padding(Insets { top: 1.6, bottom: 0.0, start: 0.0, end: 0.0 }),
     );
-    s.rule("p_theater_seasons", None, States::NONE, StylePatch::default().padding(Insets { top: 5.6, bottom: 8.0, start: 12.0, end: 12.0 }));
+    s.rule(
+        "p_theater_seasons",
+        None,
+        States::NONE,
+        StylePatch::default()
+            .padding(Insets { top: 5.6, bottom: 12.0, start: 12.0, end: 12.0 })
+            .scrollbar_width(ScrollbarWidth::Thin)
+            .scrollbar_visibility(ScrollbarVisibility::Always)
+            .scrollbar_color(ScrollbarColor::new(k.muted, k.well)),
+    );
     s.rule(
         "p_theater_chip",
         None,

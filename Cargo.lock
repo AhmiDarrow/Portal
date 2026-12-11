@@ -3645,7 +3645,7 @@ dependencies = [
 
 [[package]]
 name = "portal-api"
-version = "1.0.15"
+version = "1.0.16"
 dependencies = [
  "serde",
  "serde_json",
@@ -3653,7 +3653,7 @@ dependencies = [
 
 [[package]]
 name = "portal-engine"
-version = "1.0.15"
+version = "1.0.16"
 dependencies = [
  "flate2",
  "getrandom 0.2.17",
@@ -3673,7 +3673,7 @@ dependencies = [
 
 [[package]]
 name = "portal-http"
-version = "1.0.15"
+version = "1.0.16"
 dependencies = [
  "axum",
  "embed-resource",
@@ -3698,7 +3698,7 @@ dependencies = [
 
 [[package]]
 name = "portal-launcher"
-version = "1.0.15"
+version = "1.0.16"
 dependencies = [
  "embed-resource",
  "remedy-ui",
@@ -3709,7 +3709,7 @@ dependencies = [
 
 [[package]]
 name = "portal-library"
-version = "1.0.15"
+version = "1.0.16"
 dependencies = [
  "portal-api",
  "serde",
@@ -3718,7 +3718,7 @@ dependencies = [
 
 [[package]]
 name = "portal-web"
-version = "1.0.15"
+version = "1.0.16"
 dependencies = [
  "portal-api",
  "remedy-ui",

@@ -176,7 +176,7 @@ For work on the page, `npm run dev` in `web/` serves the dashboard with hot relo
 To build the RemedyUI dashboard, place the `RemedyUI` checkout next to Portal, install
 the Rust `wasm32-unknown-unknown` target and the `wasm-bindgen-cli` version in
 `Cargo.lock`, then run `./tools/build-web-app.ps1 -ReleaseDashboard` from PowerShell.
-Use [RemedyUI 3.0.1](https://github.com/AhmiDarrow/RemedyUI/releases/tag/v3.0.1) for Portal 1.0.15.
+Use [RemedyUI 3.0.1](https://github.com/AhmiDarrow/RemedyUI/releases/tag/v3.0.1) for Portal 1.0.16.
 Start the service and open `http://localhost:8490/`. With both bundles installed, Portal
 opens the RemedyUI dashboard on browsers that support Wasm SIMD. The classic dashboard at
 `/legacy/` also serves the TV-browser receiver, and existing `/#/cast` links reach it.

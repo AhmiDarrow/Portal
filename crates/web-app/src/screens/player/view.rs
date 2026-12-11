@@ -679,8 +679,9 @@ pub fn dock(d: &Dock) -> El {
     let root = ui
         .el("p_dock")
         .semantics(Semantics::new(Role::ContentInfo).label("Player"))
-        .child(theater_side.clone())
         .child(stage.clone())
+        // On narrow screens the episodes panel overlaps the stage.
+        .child(theater_side.clone())
         .child(side_el.clone());
     // The picture's height: 16:9 of the stage's width, at most 52% of the window (34% on a
     // phone-sized page); the bar's own height comes on top.
